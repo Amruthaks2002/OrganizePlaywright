@@ -71,6 +71,6 @@ def test_api_007_search_no_match():
         assert table_rows(page) == []
         expect(page.get_by_text(EMPTY_MESSAGE)).to_be_visible()
         assert page.locator("a[href*='page=']").count() == 0
-        assert page.get_by_text(re.compile(r"^Showing .* results$")).count() == 0
+        assert page.locator("main p").filter(has_text=re.compile(r"Showing .* results")).count() == 0
 
         browser.close()

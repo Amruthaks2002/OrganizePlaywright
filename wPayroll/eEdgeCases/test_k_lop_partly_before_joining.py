@@ -195,7 +195,11 @@ def create_run(hr: Page, year, month):
     response = hr.request.post(PAY_RUNS_URL, data={"period_year": year, "period_month": month, "pay_date": ""},
                                headers=api_headers(hr), max_redirects=0)
     location = response.headers.get("location", "")
-    assert "/pay-runs/" in location, f"creating the {month}/{year} pay run failed: {response.status} {location}"
+    if "/pay-runs/" not in location:
+        # Since 2026-11-18 the app sometimes goes back to the pay run list after creating a run, so look it up.
+        created = runs_for(hr, year, month)
+        assert created, f"creating the {month}/{year} pay run failed: {response.status} {location}"
+        return created[0]["id"]
     return int(location.rstrip("/").split("/")[-1])
 
 

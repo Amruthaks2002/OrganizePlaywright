@@ -103,7 +103,7 @@ def test_api_001_page_load_and_columns():
 
         logs = props_at(page, page.url)["apiLogs"]
         if logs["total"]:
-            line = page.get_by_text(re.compile(r"^Showing .* results$"))
+            line = page.locator("main p").filter(has_text=re.compile(r"Showing .* results"))
             expect(line).to_have_text(f"Showing {logs['from']} – {logs['to']} of {logs['total']} results")
         else:
             expect(page.get_by_text(EMPTY_MESSAGE)).to_be_visible()
