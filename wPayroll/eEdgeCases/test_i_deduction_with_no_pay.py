@@ -249,8 +249,17 @@ def recalculate(hr: Page, run_id):
     assert response.status in (200, 302, 303), f"recalculating run {run_id} failed: {response.status}"
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them. Since 2026-12-04 a new run is calculated in the
+    background: it starts as 'queued' with no payslips, and they appear a few seconds later."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
 
 
 def payslip_row(hr: Page, run_id, user_id=QA_EMPLOYEE_ID):
@@ -285,17 +294,21 @@ def add_adjustment(hr: Page, run_id, kind, employee=QA_EMPLOYEE, days=None, amou
 
 
 def test_deduction_with_no_pay():
-    """PR-478: with LOP for the whole of July 2025 there is no pay, so a one-time deduction of 500 must not
-    push net pay below 0 - it is either refused or left out (carry-forward is an open question)."""
+    """PR-478: employed only Mon 14 - Fri 18 July 2025 and on LOP all five days, so there is no pay (0 paid days),
+    and a one-time deduction of 500 must not push net pay below 0 - it is either refused or left out (carry-forward
+    is an open question). (Weekends inside an LOP range are paid since 2026-12-07, so a whole-month LOP still pays
+    the weekends; a weekday-only employment is the way to get a month with no pay.)"""
     with sync_playwright() as p:
         browser, hr, admin = open_browser(p)
 
-        with employee_dates(admin, "2024-01-01"), \
-                leaves(admin, {"start": "2025-07-01", "end": "2025-07-31", "tag": "PR-478"}), \
+        with employee_dates(admin, "2025-07-14", "2025-07-18"), \
+                leaves(admin, {"start": "2025-07-14", "end": "2025-07-18", "tag": "PR-478"}), \
                 pay_run(hr, 2025, 7) as run_id:
             add_adjustment(hr, run_id, "one_time_deduction", amount=500)
             recalculate(hr, run_id)
             row = payslip_row(hr, run_id)
+            assert row, "the employee is missing from the pay run"
+            assert (row["paid_days"], row["lop_days"]) == (0, 5), "the month should have no paid days"
             assert row["net_pay"] >= 0, f"net pay is {row['net_pay']}"
             assert row["net_pay"] == row["gross_earnings"] - row["total_deductions"]
 
@@ -307,19 +320,20 @@ def test_deduction_with_no_pay():
 #
 # Test Case: test_deduction_with_no_pay
 # Test Description:
-#   PR-478: with LOP for the whole of July 2025 there is no pay, so a one-time deduction of 500 must not push net pay
-#   below 0 - it is either refused or left out (carry-forward is an open question).
+#   PR-478: employed only Mon 14 - Fri 18 July 2025 and on LOP all five days, so there is no pay, and a one-time
+#   deduction of 500 must not push net pay below 0 - it is either refused or left out (carry-forward is an open
+#   question). Weekends inside an LOP range are paid, so a whole-month LOP would still pay the weekends.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked) and as admin (Development Quick Login) in separate
 #      sessions.
-#   2. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 1 Jan
-#      2024 and the relieving date to 31 Dec 2099 (meaning "not relieved"), and save.
-#   3. As admin, apply Loss of Pay leave on behalf of the QA employee for 1-31 Jul 2025, and approve it.
-#   4. As HR, create a draft pay run for July 2025 (creating it calculates every payslip).
+#   2. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 14 Jul
+#      2025 and the relieving date to 18 Jul 2025, and save.
+#   3. As admin, apply Loss of Pay leave on behalf of the QA employee for 14-18 Jul 2025, and approve it.
+#   4. As HR, create a draft pay run for July 2025 and wait for its payslips (they are calculated in the background).
 #   5. As HR, open Add adjustment on the pay run and try to add a One-time deduction of 500 for the QA employee (a
 #      refusal is acceptable).
 #   6. As HR, open the pay run and click Recalculate.
-#   7. Confirm the payslip's net pay is not below 0.
+#   7. Confirm the payslip has 0 paid days and 5 LOP days, and its net pay is not below 0.
 #   8. Confirm net pay = gross earnings - total deductions.
 #   9. Clean up (runs even if the test fails): delete the draft pay run, delete the leave, restore the QA employee's
 #      dates to the baseline (hire = relieving = 1 Jan 2024).

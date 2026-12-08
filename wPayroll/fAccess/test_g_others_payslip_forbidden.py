@@ -1,10 +1,13 @@
 import base64
+import calendar
 import hashlib
 import hmac
 import json
 import os
 import struct
 import time
+from contextlib import contextmanager
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -88,8 +91,53 @@ def open_hr(browser):
     return page
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
+
+
+def runs_for(hr: Page, year, month):
+    runs = props_at(hr, f"{PAY_RUNS_URL}?year={year}")["payRuns"]["data"]
+    return [r for r in runs if (r["period_year"], r["period_month"]) == (year, month)]
+
+
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them (a new run is calculated in the background)."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
+
+# A run that always exists for the access checks. QC resets have deleted every run more than once, so a fixed id
+# (the old /pay-runs/1) ends up as a 404 for everyone. January 2024 is used because the QA employee's baseline
+# (hired and relieved on 1 Jan 2024) puts them in it with a payslip, and no real payroll uses that month.
+SPARE_PERIOD = (2024, 1)
+
+
+@contextmanager
+def some_pay_run(hr: Page):
+    """The id of the January 2024 pay run: the existing one (read, never changed), or a draft created for the test and
+    deleted afterwards."""
+    year, month = SPARE_PERIOD
+    existing = runs_for(hr, year, month)
+    if existing:
+        yield existing[0]["id"]
+        return
+    goto(hr, PAY_RUNS_URL)
+    response = hr.request.post(PAY_RUNS_URL, data={"period_year": year, "period_month": month, "pay_date": ""},
+                               headers=api_headers(hr), max_redirects=0)
+    created = runs_for(hr, year, month)
+    assert created, f"creating the {calendar.month_name[month]} {year} pay run failed: {response.status}"
+    run_id = created[0]["id"]
+    try:
+        yield run_id
+    finally:
+        hr.request.delete(f"{PAY_RUNS_URL}/{run_id}", headers=api_headers(hr), max_redirects=0)
 
 
 def open_david(browser):
@@ -109,13 +157,18 @@ def status_of(page: Page, path):
 
 def a_payslip_of_someone_else(hr: Page, user_id):
     """(payslip id, owner) of a finalized payslip that doesn't belong to user_id, from the newest approved run."""
-    for year in (2027, 2026, 2025):
+    for year in (2027, 2026, 2025, 2024):  # 2024: the approved January 2024 run #79
         for run in props_at(hr, f"{PAY_RUNS_URL}?year={year}")["payRuns"]["data"]:
             if run["status"] in ("approved", "paid"):
                 for slip in run_payslips(hr, run["id"]):
                     if slip["user"]["id"] != user_id:
                         return slip["id"], slip["user"]["name"]
     return None, None
+
+
+def check_refused(david: Page, payslip_id, owner):
+    assert status_of(david, f"/payroll/payslips/{payslip_id}") == 403, f"David can open {owner}'s payslip"
+    assert status_of(david, f"/payroll/payslips/{payslip_id}/download") == 403, f"David can download {owner}'s payslip"
 
 
 def test_others_payslip_forbidden():
@@ -125,9 +178,15 @@ def test_others_payslip_forbidden():
         hr, david = open_hr(browser), open_david(browser)
 
         payslip_id, owner = a_payslip_of_someone_else(hr, DAVID_ID)
-        assert payslip_id, "no finalized payslip of another employee to try"
-        assert status_of(david, f"/payroll/payslips/{payslip_id}") == 403, f"David can open {owner}'s payslip"
-        assert status_of(david, f"/payroll/payslips/{payslip_id}/download") == 403, f"David can download {owner}'s payslip"
+        if payslip_id:
+            check_refused(david, payslip_id, owner)
+        else:
+            # No finalized payslip on QC (resets delete them, and approving a run can't be undone), so use a draft
+            # payslip of another employee - David must be refused that just the same.
+            with some_pay_run(hr) as run_id:
+                slip = next((s for s in run_payslips(hr, run_id) if s["user"]["id"] != DAVID_ID), None)
+                assert slip, "no payslip of another employee to try"
+                check_refused(david, slip["id"], slip["user"]["name"])
 
         browser.close()
 
@@ -140,7 +199,9 @@ def test_others_payslip_forbidden():
 #   PR-007 / PR-008: an employee (David) gets 403 opening, or downloading the PDF of, someone else's payslip.
 # Test Steps:
 #   1. Open a browser and sign in as HR and as David in separate sessions.
-#   2. As HR, find a finalized payslip belonging to another employee in the newest approved or paid run, and confirm
-#      one exists.
+#   2. As HR, find a finalized payslip belonging to another employee in the newest approved or paid run. If there is
+#      none (QC resets delete them and approving a run can't be undone), use the January 2024 pay run instead - the
+#      existing one, or a draft created for the test - and take a payslip there that isn't David's.
 #   3. As David, request that payslip's page and confirm it returns 403.
 #   4. As David, request that payslip's PDF download and confirm it returns 403.
+#   5. Delete the January 2024 draft if the test created it.

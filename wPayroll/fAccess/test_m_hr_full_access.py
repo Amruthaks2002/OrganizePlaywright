@@ -1,9 +1,13 @@
 import base64
+import calendar
+import json
 import hashlib
 import hmac
 import os
 import struct
 import time
+from contextlib import contextmanager
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -13,6 +17,7 @@ from utils.learning_helper import BASE_URL, goto, settle
 # Admin Payroll pages sit behind an authenticator check. The tests reuse a verified HR session saved here; when it
 # has expired they verify again with PAYROLL_HR_TOTP_SECRET (preferred) or the next unused code from
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
+PAY_RUNS_URL = f"{BASE_URL}/payroll/pay-runs"
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
 # Dedicated QA employee for the proration tests. Its baseline is hire = relieving = 2024-01-01, which keeps it out
@@ -78,10 +83,69 @@ def open_hr(browser):
     return page
 
 
-ADMIN_PAGES = ["/payroll", "/payroll/pay-runs", "/payroll/pay-runs/1", "/payroll/salaries",
+# {run} is filled in with a pay run that exists (see some_pay_run)
+ADMIN_PAGES = ["/payroll", "/payroll/pay-runs", "/payroll/pay-runs/{run}", "/payroll/salaries",
                f"/payroll/salaries/{QA_EMPLOYEE_ID}", f"/payroll/salaries/{QA_EMPLOYEE_ID}/assign",
                "/payroll/salary-revisions", "/payroll/components", "/payroll/templates", "/payroll/templates/create",
-               "/payroll/templates/1/edit", "/payroll/reports", "/payroll/settings"]
+               "/payroll/templates/1/edit", "/payroll/reports", "/payroll/logs", "/payroll/settings"]
+
+
+def page_props(page: Page):
+    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
+
+
+def props_at(page: Page, url):
+    goto(page, url)
+    return page_props(page)
+
+
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
+
+
+def runs_for(hr: Page, year, month):
+    runs = props_at(hr, f"{PAY_RUNS_URL}?year={year}")["payRuns"]["data"]
+    return [r for r in runs if (r["period_year"], r["period_month"]) == (year, month)]
+
+
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them (a new run is calculated in the background)."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
+
+# A run that always exists for the access checks. QC resets have deleted every run more than once, so a fixed id
+# (the old /pay-runs/1) ends up as a 404 for everyone. January 2024 is used because the QA employee's baseline
+# (hired and relieved on 1 Jan 2024) puts them in it with a payslip, and no real payroll uses that month.
+SPARE_PERIOD = (2024, 1)
+
+
+@contextmanager
+def some_pay_run(hr: Page):
+    """The id of the January 2024 pay run: the existing one (read, never changed), or a draft created for the test and
+    deleted afterwards."""
+    year, month = SPARE_PERIOD
+    existing = runs_for(hr, year, month)
+    if existing:
+        yield existing[0]["id"]
+        return
+    goto(hr, PAY_RUNS_URL)
+    response = hr.request.post(PAY_RUNS_URL, data={"period_year": year, "period_month": month, "pay_date": ""},
+                               headers=api_headers(hr), max_redirects=0)
+    created = runs_for(hr, year, month)
+    assert created, f"creating the {calendar.month_name[month]} {year} pay run failed: {response.status}"
+    run_id = created[0]["id"]
+    try:
+        yield run_id
+    finally:
+        hr.request.delete(f"{PAY_RUNS_URL}/{run_id}", headers=api_headers(hr), max_redirects=0)
 
 
 def status_of(page: Page, path):
@@ -95,8 +159,10 @@ def test_hr_full_access():
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        refused = [(path, status_of(hr, path)) for path in ADMIN_PAGES + ["/payroll/salaries/import/template"] if status_of(hr, path) != 200]
-        assert not refused, f"HR refused: {refused}"
+        with some_pay_run(hr) as run_id:
+            paths = [path.format(run=run_id) for path in ADMIN_PAGES] + ["/payroll/salaries/import/template"]
+            refused = [(path, status) for path in paths if (status := status_of(hr, path)) != 200]
+            assert not refused, f"HR refused: {refused}"
 
         browser.close()
 
@@ -110,7 +176,10 @@ def test_hr_full_access():
 #   WPS register first ask for an authenticator code; they are covered by PR-130, PR-227 and PR-228.)
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Request every admin Payroll page: dashboard, pay runs and a pay run's detail, salaries, an employee's salary
-#      and assign pages, salary revisions, components, templates (list, create, edit), reports and settings.
-#   3. Request the salary import template download.
-#   4. Confirm every request returns 200; the failure message lists anything refused and its status.
+#   2. As HR, use the January 2024 pay run if one exists; otherwise create a draft for January 2024 (deleted at the
+#      end). A real run is needed because QC resets delete runs, and a missing run is a 404 for everyone.
+#   3. Request every admin Payroll page: dashboard, pay runs and that run's detail, salaries, an employee's salary
+#      and assign pages, salary revisions, components, templates (list, create, edit), reports, logs and settings.
+#   4. Request the salary import template download.
+#   5. Confirm every request returns 200; the failure message lists anything refused and its status.
+#   6. Delete the January 2024 draft if the test created it.

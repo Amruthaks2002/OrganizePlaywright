@@ -114,15 +114,16 @@ def payroll_settings(hr: Page):
 
 
 def test_pan_too_long():
-    """PR-023: a company PAN longer than 20 characters is refused, on the page (maxlength 20) and by the server."""
+    """PR-023: a company PAN longer than 10 characters is refused, on the page (maxlength 10, a PAN is exactly 10)
+    and by the server. (The limit was 20 before the payroll redesign of December 2026.)"""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
         before = payroll_settings(hr)
 
         goto(hr, SETTINGS_URL)
-        assert hr.locator("#pan").get_attribute("maxlength") == "20"
-        status, body = api(hr, "PUT", "/payroll/settings", {**before, "pan": "A" * 21})
+        assert hr.locator("#pan").get_attribute("maxlength") == "10"
+        status, body = api(hr, "PUT", "/payroll/settings", {**before, "pan": "ABCDE1234FG"})  # a valid PAN plus one character
         assert status == 422 and "pan" in errors_of(body), f"{status} {body}"
         assert payroll_settings(hr) == before
 
@@ -134,11 +135,12 @@ def test_pan_too_long():
 #
 # Test Case: test_pan_too_long
 # Test Description:
-#   PR-023: a company PAN longer than 20 characters is refused, on the page (maxlength 20) and by the server.
+#   PR-023: a company PAN longer than 10 characters is refused, on the page (maxlength 10, a PAN is exactly 10) and
+#   by the server.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
 #   2. Note the current Payroll settings.
-#   3. Open Payroll Settings and confirm the PAN field has a maximum length of 20.
-#   4. Send a save-settings request with a 21-character PAN.
+#   3. Open Payroll Settings and confirm the PAN field has a maximum length of 10.
+#   4. Send a save-settings request with an 11-character PAN (ABCDE1234FG: a valid PAN plus one character).
 #   5. Confirm it returns 422 with a pan error.
 #   6. Read the settings again and confirm nothing changed.

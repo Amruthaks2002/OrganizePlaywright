@@ -184,8 +184,17 @@ def pay_run(hr: Page, year, month):
         delete_run(hr, run_id)
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them. Since 2026-12-04 a new run is calculated in the
+    background: it starts as 'queued' with no payslips, and they appear a few seconds later."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
 
 
 def payslip_row(hr: Page, run_id, user_id=QA_EMPLOYEE_ID):
@@ -225,7 +234,7 @@ def test_payslip_shows_joining_date():
 #      sessions.
 #   2. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 16 Nov
 #      2025 and the relieving date to 31 Dec 2099 (meaning "not relieved"), and save.
-#   3. As HR, create a draft pay run for November 2025 (creating it calculates every payslip).
+#   3. As HR, create a draft pay run for November 2025 and wait for its payslips (they are calculated in the background).
 #   4. Confirm the QA employee's payslip has 15 paid days.
 #   5. Confirm the payslip's saved employee details have the hire date 2025-11-16.
 #   6. Open the payslip page and confirm it shows "16 Nov, 2025".

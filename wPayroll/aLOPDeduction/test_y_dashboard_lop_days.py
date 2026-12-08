@@ -104,8 +104,17 @@ def runs_for(hr: Page, year, month):
     return [r for r in runs if (r["period_year"], r["period_month"]) == (year, month)]
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them. Since 2026-12-04 a new run is calculated in the
+    background: it starts as 'queued' with no payslips, and they appear a few seconds later."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
 
 
 def test_dashboard_lop_days():

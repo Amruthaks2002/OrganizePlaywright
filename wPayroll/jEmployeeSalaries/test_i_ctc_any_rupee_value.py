@@ -108,4 +108,5 @@ def test_ctc_any_rupee_value():
 #   1. Open a browser and sign in as HR (Payroll unlocked).
 #   2. Open the QA employee's assign-salary form.
 #   3. Enter 1250500 in the CTC field, without saving.
-#   4. Confirm the browser treats the field as valid; the failure message shows its validation message.
+#   4. Confirm the browser treats the field as valid; the failure message shows its 
+# validation message.

@@ -7,6 +7,7 @@ import os
 import struct
 import time
 from contextlib import contextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import quote, unquote
 
 import pytest
@@ -30,6 +31,8 @@ NOT_RELIEVED = "2099-12-31"
 LOP_LEAVE = 57
 QA_REASON = "QA payroll"
 LOP_LINE = "LOP"
+# rupees of rounding drift allowed between our figures and the app's (it rounds every component separately)
+TOLERANCE = 2
 
 
 def api_headers(page: Page):
@@ -243,8 +246,16 @@ def pay_run(hr: Page, year, month):
         delete_run(hr, run_id)
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them. Since 2026-12-04 a new run is calculated in the
+    background: it starts as 'queued' with no payslips, and they appear a few seconds later."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
 
 
 def payslip_row(hr: Page, run_id, user_id=QA_EMPLOYEE_ID):
@@ -256,23 +267,113 @@ def payslip_detail(hr: Page, payslip_id):
     return props_at(hr, f"{BASE_URL}/payroll/payslips/{payslip_id}")["payslip"]
 
 
+def rupees(value):
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def salary_components(hr: Page, user_id=QA_EMPLOYEE_ID):
+    """The employee's live salary components by code, plus the statutory rules the expected pay is worked out from:
+    PF rates and wage ceiling and the flat LWF amount from Payroll Settings, and the salary's monthly PF wages."""
+    salary = props_at(hr, f"{BASE_URL}/payroll/salaries/{user_id}")["currentSalary"]
+    assert salary, f"QA employee {user_id} has no active salary - assign one (Standard, 12 L gross from 2024-01-01)"
+    settings = props_at(hr, f"{BASE_URL}/payroll/settings")["statutoryRules"]
+    components = {c["code"]: c for c in salary["components"]}
+    components["_rules"] = {
+        "pf_wages": salary["slab"]["pf_wages"],
+        "pf_employee_rate": settings["pf_employee_rate"],
+        "pf_employer_rate": settings["pf_employer_rate"],
+        "pf_ceiling": settings["pf_wage_ceiling"] if settings["pf_restrict_to_ceiling"] else None,
+        "lwf": settings["lwf_employee_amount"] if "LWF_EMP" in components else 0,
+    }
+    return components
+
+
+def expected_pay(components, paid, total):
+    """What the employee should earn for `paid` of `total` days: each earning prorated and rounded on its own; PF
+    (employee and employer) is its rate of the prorated PF wages, capped at the PF wage ceiling; LWF is a flat
+    monthly amount that LOP doesn't reduce."""
+    rules = components["_rules"]
+    ratio = Decimal(str(paid)) / Decimal(str(total))
+    earned = {code: rupees(Decimal(str(c["monthly_amount"])) * ratio)
+              for code, c in components.items() if code != "_rules" and c["type"] == "earning"}
+    pf_wages = Decimal(str(rules["pf_wages"] or 0)) * ratio
+    if rules["pf_ceiling"] is not None:
+        pf_wages = min(pf_wages, Decimal(str(rules["pf_ceiling"])))
+
+    def pf(rate):
+        return rupees(Decimal(str(rate)) / 100 * pf_wages) if "PF_EMP" in components else 0
+
+    total_earned = sum(earned.values())
+    return {"earned": total_earned, "pf": pf(rules["pf_employee_rate"]), "pf_er": pf(rules["pf_employer_rate"]),
+            "lwf": rules["lwf"] if total_earned else 0}
+
+
 def item_amount(items, code):
     return sum(i["amount"] for i in items if i["code"] == code)
 
 
+def check_payslip(hr: Page, run_id, components, total, paid, lop, user_id=QA_EMPLOYEE_ID, extra_earning=0,
+                  paid_for=None):
+    """Problems with the employee's payslip, compared with the expected days and pay (empty list when it's right).
+    The app keeps gross at the employed-days figure and takes LOP off as a 'Loss of Pay' line, so the amount
+    actually earned is gross minus that line. ESI must stay off (eligibility is decided on the full monthly wage);
+    the half-yearly professional tax has its own cases, so whatever PT the run deducted is taken as given.
+    paid_for: (paid, out of) working days when the run uses the working-days basis - the pay is prorated on those
+    and only the LOP days are compared."""
+    row = payslip_row(hr, run_id, user_id)
+    if row is None:
+        return ["the employee is missing from the pay run"]
+    items = payslip_detail(hr, row["id"])["items"]
+    want = expected_pay(components, *(paid_for or (paid, total)))
+    pt = item_amount(items, "PT")
+    problems = []
+
+    def compare(name, got, expected, tolerance=0):
+        if abs(Decimal(str(got)) - Decimal(str(expected))) > tolerance:
+            problems.append(f"{name}: got {got}, expected {expected}")
+
+    if paid_for is None:
+        compare("days in month", row["total_days"], total)
+        compare("paid days", row["paid_days"], paid)
+    compare("LOP days", row["lop_days"], lop)
+    compare("earned gross (gross - Loss of Pay)", row["gross_earnings"] - item_amount(items, LOP_LINE),
+            want["earned"] + extra_earning, TOLERANCE)
+    compare("PF (employee)", item_amount(items, "PF_EMP"), want["pf"], TOLERANCE)
+    compare("PF (employer)", item_amount(items, "PF_ER"), want["pf_er"], TOLERANCE)
+    compare("LWF (employee)", item_amount(items, "LWF_EMP"), want["lwf"])
+    compare("ESI (employee)", item_amount(items, "ESI_EMP"), 0)
+    compare("ESI (employer)", item_amount(items, "ESI_ER"), 0)
+    compare("net pay", row["net_pay"], want["earned"] + extra_earning - want["pf"] - want["lwf"] - pt, TOLERANCE)
+    compare("net = gross - deductions", row["net_pay"], row["gross_earnings"] - row["total_deductions"])
+    if want["earned"] == 0 and pt:
+        problems.append(f"professional tax {pt} deducted from a month with no pay")
+    if row["net_pay"] < 0:
+        problems.append(f"net pay is negative: {row['net_pay']}")
+    return problems
+
+
+def assert_payslip(hr: Page, run_id, components, total, paid, lop, **kwargs):
+    problems = check_payslip(hr, run_id, components, total, paid, lop, **kwargs)
+    assert not problems, "payslip is wrong:\n  " + "\n  ".join(problems)
+
+
 def test_esi_not_triggered_by_lop():
-    """PR-422: ESI eligibility is decided on the full monthly wage (98,200), not on the pay left after LOP. With 25 LOP
-    days (3-27 November 2025) only about 16,400 is earned - under the 21,000 threshold - but no ESI may be deducted.
-    The QA employee's profile has ESI enabled."""
+    """PR-422: ESI eligibility is decided on the full monthly wage (1,00,000), not on the pay left after LOP. LOP
+    leave for every working day of July 2025 (23 days; weekends are paid) leaves only 8 of 31 days paid, about 25,800
+    earned, and no ESI may be deducted. The QA employee's profile has ESI enabled.
+    (Since weekends are paid, earned pay can no longer drop under the 21,000 ESI threshold, so that precondition was
+    dropped; this is the lowest the month can go.)"""
     with sync_playwright() as p:
         browser, hr, admin = open_browser(p)
+        salary_components(hr)  # fails early with a clear message if the QA employee has no salary
 
         with employee_dates(admin, "2024-01-01"), \
-                leaves(admin, {"start": "2025-11-03", "end": "2025-11-27", "tag": "PR-422"}), \
-                pay_run(hr, 2025, 11) as run_id:
+                leaves(admin, {"start": "2025-07-01", "end": "2025-07-31", "tag": "PR-422"}), \
+                pay_run(hr, 2025, 7) as run_id:
             row = payslip_row(hr, run_id)
+            assert row, "the employee is missing from the pay run"
+            assert row["lop_days"] == 23
             items = payslip_detail(hr, row["id"])["items"]
-            assert row["gross_earnings"] - item_amount(items, LOP_LINE) < 21000
             assert (item_amount(items, "ESI_EMP"), item_amount(items, "ESI_ER")) == (0, 0)
 
         browser.close()
@@ -283,18 +384,20 @@ def test_esi_not_triggered_by_lop():
 #
 # Test Case: test_esi_not_triggered_by_lop
 # Test Description:
-#   PR-422: ESI eligibility is decided on the full monthly wage (98,200), not on the pay left after LOP. With 25 LOP
-#   days (3-27 November 2025) only about 16,400 is earned - under the 21,000 threshold - but no ESI may be deducted.
-#   The QA employee's profile has ESI enabled.
+#   PR-422: ESI eligibility is decided on the full monthly wage (1,00,000), not on the pay left after LOP. With LOP on
+#   every working day of July 2025 (8 of 31 days paid, about 25,800 earned) no ESI may be deducted. The QA employee's
+#   profile has ESI enabled.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked) and as admin (Development Quick Login) in separate
 #      sessions.
-#   2. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 1 Jan
+#   2. As HR, read the QA employee's current salary (components and PF wages) and the Payroll Settings (PF rates,
+#      PF wage ceiling, LWF amount); the expected pay is worked out from them.
+#   3. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 1 Jan
 #      2024 and the relieving date to 31 Dec 2099 (meaning "not relieved"), and save.
-#   3. As admin, apply Loss of Pay leave on behalf of the QA employee for 3-27 Nov 2025, and approve it.
-#   4. As HR, create a draft pay run for November 2025 (creating it calculates every payslip).
-#   5. Read the payslip of the QA employee from the run and open its line items.
-#   6. Confirm the pay actually earned (gross minus the Loss of Pay line) is under the 21,000 ESI threshold.
+#   4. As admin, apply Loss of Pay leave on behalf of the QA employee for 1-31 Jul 2025, and approve it.
+#   5. As HR, create a draft pay run for July 2025 and wait until its payslips are calculated (it runs in the
+#      background).
+#   6. Read the payslip of the QA employee from the run: 23 LOP days; open its line items.
 #   7. Confirm the employee ESI and employer ESI lines are both 0.
 #   8. Clean up (runs even if the test fails): delete the draft pay run, delete the leave, restore the QA employee's
 #      dates to the baseline (hire = relieving = 1 Jan 2024).

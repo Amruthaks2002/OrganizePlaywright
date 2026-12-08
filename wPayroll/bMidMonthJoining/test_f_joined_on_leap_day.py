@@ -188,8 +188,17 @@ def pay_run(hr: Page, year, month):
         delete_run(hr, run_id)
 
 
-def run_payslips(hr: Page, run_id):
-    return props_at(hr, f"{PAY_RUNS_URL}/{run_id}")["payslips"]
+def run_payslips(hr: Page, run_id, wait=30):
+    """The run's payslips once the app has finished calculating them. Since 2026-12-04 a new run is calculated in the
+    background: it starts as 'queued' with no payslips, and they appear a few seconds later."""
+    deadline = time.time() + wait
+    while True:
+        props = props_at(hr, f"{PAY_RUNS_URL}/{run_id}")
+        busy = (props.get("payRun") or {}).get("processing_status") in ("queued", "processing")
+        if (not busy and props["payslips"]) or time.time() > deadline:
+            return props["payslips"]
+        hr.wait_for_timeout(2000)
+
 
 
 def payslip_row(hr: Page, run_id, user_id=QA_EMPLOYEE_ID):
@@ -206,17 +215,41 @@ def rupees(value):
 
 
 def salary_components(hr: Page, user_id=QA_EMPLOYEE_ID):
-    return {c["code"]: c for c in props_at(hr, f"{BASE_URL}/payroll/salaries/{user_id}")["currentSalary"]["components"]}
+    """The employee's live salary components by code, plus the statutory rules the expected pay is worked out from:
+    PF rates and wage ceiling and the flat LWF amount from Payroll Settings, and the salary's monthly PF wages."""
+    salary = props_at(hr, f"{BASE_URL}/payroll/salaries/{user_id}")["currentSalary"]
+    assert salary, f"QA employee {user_id} has no active salary - assign one (Standard, 12 L gross from 2024-01-01)"
+    settings = props_at(hr, f"{BASE_URL}/payroll/settings")["statutoryRules"]
+    components = {c["code"]: c for c in salary["components"]}
+    components["_rules"] = {
+        "pf_wages": salary["slab"]["pf_wages"],
+        "pf_employee_rate": settings["pf_employee_rate"],
+        "pf_employer_rate": settings["pf_employer_rate"],
+        "pf_ceiling": settings["pf_wage_ceiling"] if settings["pf_restrict_to_ceiling"] else None,
+        "lwf": settings["lwf_employee_amount"] if "LWF_EMP" in components else 0,
+    }
+    return components
 
 
 def expected_pay(components, paid, total):
-    """What the employee should earn for `paid` of `total` days: each earning prorated and rounded on its own, and
-    PF 12% of the earned Basic + DA up to the 15,000 ceiling."""
+    """What the employee should earn for `paid` of `total` days: each earning prorated and rounded on its own; PF
+    (employee and employer) is its rate of the prorated PF wages, capped at the PF wage ceiling; LWF is a flat
+    monthly amount that LOP doesn't reduce."""
+    rules = components["_rules"]
     ratio = Decimal(str(paid)) / Decimal(str(total))
     earned = {code: rupees(Decimal(str(c["monthly_amount"])) * ratio)
-              for code, c in components.items() if c["type"] == "earning"}
-    pf = rupees(Decimal("0.12") * min(earned.get("BASIC", 0) + earned.get("DA", 0), 15000)) if "PF_EMP" in components else 0
-    return {"earned": sum(earned.values()), "pf": pf}
+              for code, c in components.items() if code != "_rules" and c["type"] == "earning"}
+    pf_wages = Decimal(str(rules["pf_wages"] or 0)) * ratio
+    if rules["pf_ceiling"] is not None:
+        pf_wages = min(pf_wages, Decimal(str(rules["pf_ceiling"])))
+
+    def pf(rate):
+        return rupees(Decimal(str(rate)) / 100 * pf_wages) if "PF_EMP" in components else 0
+
+    total_earned = sum(earned.values())
+    return {"earned": total_earned, "pf": pf(rules["pf_employee_rate"]), "pf_er": pf(rules["pf_employer_rate"]),
+            "lwf": rules["lwf"] if total_earned else 0}
+
 
 
 def item_amount(items, code):
@@ -250,10 +283,11 @@ def check_payslip(hr: Page, run_id, components, total, paid, lop, user_id=QA_EMP
     compare("earned gross (gross - Loss of Pay)", row["gross_earnings"] - item_amount(items, LOP_LINE),
             want["earned"] + extra_earning, TOLERANCE)
     compare("PF (employee)", item_amount(items, "PF_EMP"), want["pf"], TOLERANCE)
-    compare("PF (employer)", item_amount(items, "PF_ER"), want["pf"], TOLERANCE)
+    compare("PF (employer)", item_amount(items, "PF_ER"), want["pf_er"], TOLERANCE)
+    compare("LWF (employee)", item_amount(items, "LWF_EMP"), want["lwf"])
     compare("ESI (employee)", item_amount(items, "ESI_EMP"), 0)
     compare("ESI (employer)", item_amount(items, "ESI_ER"), 0)
-    compare("net pay", row["net_pay"], want["earned"] + extra_earning - want["pf"] - pt, TOLERANCE)
+    compare("net pay", row["net_pay"], want["earned"] + extra_earning - want["pf"] - want["lwf"] - pt, TOLERANCE)
     compare("net = gross - deductions", row["net_pay"], row["gross_earnings"] - row["total_deductions"])
     if want["earned"] == 0 and pt:
         problems.append(f"professional tax {pt} deducted from a month with no pay")
@@ -288,13 +322,14 @@ def test_joined_on_leap_day():
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked) and as admin (Development Quick Login) in separate
 #      sessions.
-#   2. As HR, read the QA employee's current salary components; the expected pay is worked out from them.
+#   2. As HR, read the QA employee's current salary (components and PF wages) and the Payroll Settings (PF rates,
+#      PF wage ceiling, LWF amount); the expected pay is worked out from them.
 #   3. As admin, open Users, edit the QA employee (AutoUser_tNuUc, zoBUb@testmail.com), set the hire date to 29 Feb
 #      2024 and the relieving date to 31 Dec 2099 (meaning "not relieved"), and save.
-#   4. As HR, create a draft pay run for February 2024 (creating it calculates every payslip).
+#   4. As HR, create a draft pay run for February 2024 and wait for its payslips (they are calculated in the background).
 #   5. Open the payslip in the run and verify: 29 days in the month, 1 paid days, 0 LOP days; earned gross (gross
 #      minus the Loss of Pay line) matches each earning prorated and rounded on its own; employee and employer PF are
-#      12% of the earned Basic + DA up to the 15,000 ceiling; ESI is 0; net pay = earned - PF - professional tax
-#      (within 2 rupees); net = gross - total deductions; net is not negative.
+#      their rates (12%) of the prorated PF wages, capped at the PF wage ceiling (25,000); LWF is the flat 100;
+#      ESI is 0; net pay = earned - PF - LWF - professional tax (within 2 rupees); net = gross - total deductions; net is not negative.
 #   6. Clean up (runs even if the test fails): delete the draft pay run, restore the QA employee's dates to the
 #      baseline (hire = relieving = 1 Jan 2024).

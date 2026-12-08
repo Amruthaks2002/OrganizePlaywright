@@ -116,8 +116,18 @@ def create_run(hr: Page, year, month):
     return int(location.rstrip("/").split("/")[-1])
 
 
-def delete_run(hr: Page, run_id):
+def delete_run(hr: Page, run_id, wait=60):
+    """Deletes a draft run. A run still being calculated in the background isn't deleted, so wait for it to finish
+    first, then check it's really gone (a failed delete used to leave the draft behind)."""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        status = (props_at(hr, f"{PAY_RUNS_URL}/{run_id}").get("payRun") or {}).get("processing_status")
+        if status not in ("queued", "processing"):
+            break
+        hr.wait_for_timeout(2000)
     hr.request.delete(f"{PAY_RUNS_URL}/{run_id}", headers=api_headers(hr), max_redirects=0)
+    gone = hr.request.get(f"{PAY_RUNS_URL}/{run_id}", max_redirects=0).status == 404
+    assert gone, f"draft pay run #{run_id} could not be deleted - delete it by hand"
 
 
 @contextmanager

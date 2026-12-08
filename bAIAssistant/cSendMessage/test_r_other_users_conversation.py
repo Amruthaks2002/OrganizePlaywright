@@ -30,5 +30,4 @@ def test_other_users_conversation():
         else:
             assert response.status in (403, 404, 422), f"unexpected status {response.status}"
 
-        time.sleep(20)
         browser.close()

@@ -19,7 +19,8 @@ def open_role(browser, role):
 
 
 ADMIN_LINKS = ["/payroll", "/payroll/pay-runs", "/payroll/salaries", "/payroll/salary-revisions", "/payroll/components",
-               "/payroll/templates", "/payroll/reports", "/payroll/settings", "/payroll/my/payslips", "/payroll/my/salary"]
+               "/payroll/templates", "/payroll/reports", "/payroll/logs", "/payroll/settings", "/payroll/my/payslips",
+               "/payroll/my/salary"]
 
 
 def sidebar_payroll_links(page: Page):
@@ -30,8 +31,8 @@ def sidebar_payroll_links(page: Page):
 
 
 def test_admin_sidebar():
-    """PR-001: the admin's sidebar has all 10 Payroll links (Dashboard, Pay Runs, Employee Salaries, Salary Revisions,
-    Salary Components, Templates, Reports, Settings, My Payslips, My Salary)."""
+    """PR-001: the admin's sidebar has all 11 Payroll links (Dashboard, Pay Runs, Employee Salaries, Salary Revisions,
+    Salary Components, Templates, Reports, Logs, Settings, My Payslips, My Salary)."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         admin = open_role(browser, "admin")
@@ -46,10 +47,10 @@ def test_admin_sidebar():
 #
 # Test Case: test_admin_sidebar
 # Test Description:
-#   PR-001: the admin's sidebar has all 10 Payroll links (Dashboard, Pay Runs, Employee Salaries, Salary Revisions,
-#   Salary Components, Templates, Reports, Settings, My Payslips, My Salary).
+#   PR-001: the admin's sidebar has all 11 Payroll links (Dashboard, Pay Runs, Employee Salaries, Salary Revisions,
+#   Salary Components, Templates, Reports, Logs, Settings, My Payslips, My Salary).
 # Test Steps:
 #   1. Open a browser and sign in as admin through the Development Quick Login.
 #   2. Read the Payroll links in the sidebar and compare them with the expected list.
-#   3. Confirm exactly these 10 are present: Dashboard, Pay Runs, Employee Salaries, Salary Revisions, Salary
-#      Components, Templates, Reports, Settings, My Payslips and My Salary.
+#   3. Confirm exactly these 11 are present: Dashboard, Pay Runs, Employee Salaries, Salary Revisions, Salary
+#      Components, Templates, Reports, Logs, Settings, My Payslips and My Salary.

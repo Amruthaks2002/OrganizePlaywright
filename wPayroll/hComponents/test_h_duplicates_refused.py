@@ -159,7 +159,8 @@ def test_duplicates_refused():
 #
 # Test Case: test_duplicates_refused
 # Test Description:
-#   PR-047: a component reusing an existing code (HRA) or an existing name (HRA) is refused. Anything that does get
+#   PR-047: a component reusing an existing code (HRA) or an existing name (HRA) 
+# is refused. Anything that does get
 #   created is deleted.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).

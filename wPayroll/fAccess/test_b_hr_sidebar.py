@@ -19,7 +19,8 @@ def open_role(browser, role):
 
 
 ADMIN_LINKS = ["/payroll", "/payroll/pay-runs", "/payroll/salaries", "/payroll/salary-revisions", "/payroll/components",
-               "/payroll/templates", "/payroll/reports", "/payroll/settings", "/payroll/my/payslips", "/payroll/my/salary"]
+               "/payroll/templates", "/payroll/reports", "/payroll/logs", "/payroll/settings", "/payroll/my/payslips",
+               "/payroll/my/salary"]
 
 
 def sidebar_payroll_links(page: Page):
@@ -30,7 +31,7 @@ def sidebar_payroll_links(page: Page):
 
 
 def test_hr_sidebar():
-    """PR-002: HR's sidebar has the same 10 Payroll links as the admin's."""
+    """PR-002: HR's sidebar has the same 11 Payroll links as the admin's."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_role(browser, "hr")
@@ -45,8 +46,8 @@ def test_hr_sidebar():
 #
 # Test Case: test_hr_sidebar
 # Test Description:
-#   PR-002: HR's sidebar has the same 10 Payroll links as the admin's.
+#   PR-002: HR's sidebar has the same 11 Payroll links as the admin's.
 # Test Steps:
 #   1. Open a browser and sign in as HR through the Development Quick Login.
 #   2. Read the Payroll links in the sidebar.
-#   3. Confirm they are the same 10 links the admin sees.
+#   3. Confirm they are the same 11 links the admin sees (Logs included).
