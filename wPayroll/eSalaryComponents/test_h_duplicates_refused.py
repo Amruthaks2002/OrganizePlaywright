@@ -5,6 +5,7 @@ import json
 import os
 import struct
 import time
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -16,6 +17,12 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
+
+
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -81,8 +88,26 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
+
+
+def api(page: Page, method, path, data=None):
+    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
+    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
+                                  max_redirects=0)
+    try:
+        return response.status, response.json()
+    except Exception:
+        return response.status, response.text()
+
+
+def errors_of(body):
+    return body.get("errors", {}) if isinstance(body, dict) else {}
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
@@ -96,18 +121,39 @@ def component_by_code(hr: Page, code):
     return next((c for c in components(hr) if c["code"] == code), None)
 
 
-SALARIES_URL = f"{BASE_URL}/payroll/salaries"
+def component_data(**fields):
+    data = {"name": "", "code": "", "type": "earning", "calculation_type": "fixed", "value": 0, "is_taxable": True,
+            "is_prorated": True, "display_order": 90, "description": ""}
+    data.update(fields)
+    return data
 
 
-def test_in_use_count():
-    """PR-044: Basic's "in use" count equals the number of employees with an active salary (every salary has Basic).
-    Known bug: superseded revisions are counted too (seen as "2 staff" for 1 employee). Fails until that's fixed."""
+def create_component(hr: Page, **fields):
+    """Creates a component through the API and returns (status, body)."""
+    goto(hr, COMPONENTS_URL)
+    return api(hr, "POST", "/payroll/components", component_data(**fields))
+
+
+def delete_component_by_code(hr: Page, code):
+    found = component_by_code(hr, code)
+    if found:
+        api(hr, "DELETE", f"/payroll/components/{found['id']}")
+
+
+def test_duplicates_refused():
+    """PR-047: a component reusing an existing code (HRA) or an existing name (HRA) is refused.
+    Anything that does get created is deleted."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        with_salary = props_at(hr, SALARIES_URL)["stats"]["with_salary"]
-        assert component_by_code(hr, "BASIC")["in_use_count"] == with_salary
+        status, body = create_component(hr, name="QA duplicate code", code="HRA")
+        assert status == 422 and "code" in errors_of(body), f"duplicate code: {status} {body}"
+        try:
+            status, body = create_component(hr, name=component_by_code(hr, "HRA")["name"], code="QADUPNAME")
+            assert status == 422 and "name" in errors_of(body), f"duplicate name accepted: {status}"
+        finally:
+            delete_component_by_code(hr, "QADUPNAME")
 
         browser.close()
 
@@ -115,12 +161,15 @@ def test_in_use_count():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_in_use_count
+# Test Case: test_duplicates_refused
 # Test Description:
-#   PR-044: Basic's "in use" count equals the number of employees with an active salary (every salary has Basic).
-#   Known bug: superseded revisions are counted too (seen as "2 staff" for 1 employee). Fails until that's fixed.
+#   PR-047: a component reusing an existing code (HRA) or an existing name (HRA) 
+# is refused. Anything that does get
+#   created is deleted.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Open Employee Salaries and read the number of employees with a salary.
-#   3. Read the Basic component's "in use" count.
-#   4. Confirm the two numbers are equal.
+#   2. Send a create-component request with a new name and the existing code "HRA".
+#   3. Confirm it returns 422 with a code error.
+#   4. Send another with the existing HRA name and the new code QADUPNAME.
+#   5. Confirm it returns 422 with a name error.
+#   6. Clean up (runs even if the test fails): delete any QADUPNAME component.

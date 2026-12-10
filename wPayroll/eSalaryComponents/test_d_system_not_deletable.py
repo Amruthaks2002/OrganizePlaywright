@@ -5,10 +5,9 @@ import json
 import os
 import struct
 import time
-from urllib.parse import unquote
 
 import pytest
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Page, sync_playwright
 from utils.learning_helper import BASE_URL, goto, settle
 
 
@@ -17,12 +16,6 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-
-
-def api_headers(page: Page):
-    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
-    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
-    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -88,18 +81,12 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
-
-
-def api(page: Page, method, path, data=None):
-    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
-    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
-                                  max_redirects=0)
-    try:
-        return response.status, response.json()
-    except Exception:
-        return response.status, response.text()
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
@@ -109,47 +96,18 @@ def components(hr: Page):
     return props_at(hr, COMPONENTS_URL)["components"]
 
 
-def component_by_code(hr: Page, code):
-    return next((c for c in components(hr) if c["code"] == code), None)
-
-
-def component_data(**fields):
-    data = {"name": "", "code": "", "type": "earning", "calculation_type": "fixed", "value": 0, "is_taxable": True,
-            "is_prorated": True, "display_order": 90, "description": ""}
-    data.update(fields)
-    return data
-
-
-def create_component(hr: Page, **fields):
-    """Creates a component through the API and returns (status, body)."""
-    goto(hr, COMPONENTS_URL)
-    return api(hr, "POST", "/payroll/components", component_data(**fields))
-
-
-def modal_button(page: Page, name):
-    """Clicks a button in the topmost dialog."""
-    page.locator("div.fixed:visible").get_by_role("button", name=name, exact=False).last.click()
-    page.wait_for_timeout(1000)
-
-
-def test_delete_unused():
-    """PR-057: an unused custom component can be deleted from its row."""
+def test_system_not_deletable():
+    """PR-043: system components carry the "system" badge and have no Delete action."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        hr.on("dialog", lambda d: d.accept())
+        system = [c["code"] for c in components(hr) if c["is_system"]]
 
-        create_component(hr, name="QA delete me", code="QADELME")
-        try:
-            goto(hr, COMPONENTS_URL)
-            hr.locator("main tbody tr").filter(has_text="QADELME").first.get_by_role("button", name="Delete").click()
-            modal_button(hr, "Delete")
-            expect(hr.locator("main tbody tr").filter(has_text="QADELME")).to_have_count(0, timeout=10000)
-            assert component_by_code(hr, "QADELME") is None
-        finally:
-            found = component_by_code(hr, "QADELME")
-            if found:
-                api(hr, "DELETE", f"/payroll/components/{found['id']}")
+        goto(hr, COMPONENTS_URL)
+        for code in system:
+            row = hr.locator("main tbody tr").filter(has_text=code).first
+            assert "system" in row.inner_text(), f"{code} has no system badge"
+            assert row.get_by_role("button", name="Delete").count() == 0, f"{code} can be deleted"
 
         browser.close()
 
@@ -157,13 +115,11 @@ def test_delete_unused():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_delete_unused
+# Test Case: test_system_not_deletable
 # Test Description:
-#   PR-057: an unused custom component can be deleted from its row.
+#   PR-043: system components carry the "system" badge and have no Delete action.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Create a component with the code QADELME.
-#   3. Open Salary Components, click Delete on its row and confirm in the dialog.
-#   4. Confirm the row disappears.
-#   5. Confirm the component no longer exists in the page data.
-#   6. Clean up (runs even if the test fails): delete the component if it is still there.
+#   2. Read the codes of all the system components from the page data.
+#   3. Open Salary Components.
+#   4. For each system component's row, confirm it shows the "system" badge and has no Delete button.

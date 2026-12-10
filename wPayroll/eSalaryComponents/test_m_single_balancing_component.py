@@ -5,6 +5,7 @@ import json
 import os
 import struct
 import time
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -16,6 +17,12 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
+
+
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -81,25 +88,69 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
+
+
+def api(page: Page, method, path, data=None):
+    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
+    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
+                                  max_redirects=0)
+    try:
+        return response.status, response.json()
+    except Exception:
+        return response.status, response.text()
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
 
 
-def test_statutory_panel():
-    """PR-058: the statutory limits panel shows PF 12% / 12% with a 15,000 ceiling and ESI 0.75% / 3.25% under
-    21,000."""
+def components(hr: Page):
+    return props_at(hr, COMPONENTS_URL)["components"]
+
+
+def component_by_code(hr: Page, code):
+    return next((c for c in components(hr) if c["code"] == code), None)
+
+
+def component_data(**fields):
+    data = {"name": "", "code": "", "type": "earning", "calculation_type": "fixed", "value": 0, "is_taxable": True,
+            "is_prorated": True, "display_order": 90, "description": ""}
+    data.update(fields)
+    return data
+
+
+def create_component(hr: Page, **fields):
+    """Creates a component through the API and returns (status, body)."""
+    goto(hr, COMPONENTS_URL)
+    return api(hr, "POST", "/payroll/components", component_data(**fields))
+
+
+def delete_component_by_code(hr: Page, code):
+    found = component_by_code(hr, code)
+    if found:
+        api(hr, "DELETE", f"/payroll/components/{found['id']}")
+
+
+def test_single_balancing_component():
+    """PR-052: "Balance of CTC" isn't offered for a new component, and the server refuses a second balancing
+    component. Anything created is deleted."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        panel = {row["label"]: row["value"] for row in props_at(hr, COMPONENTS_URL)["statutory"]}
-        assert panel["PF employee / employer"] == "12% / 12%"
-        assert panel["PF wage ceiling"] == "₹15,000 / mo"
-        assert panel["ESI employee / employer"] == "0.75% / 3.25%"
-        assert panel["ESI gross threshold"] == "₹21,000 / mo"
+        goto(hr, COMPONENTS_URL)
+        hr.locator("main").get_by_role("button", name="New component").click()
+        assert "Balance of CTC" not in hr.locator("#c-calc option").all_inner_texts()
+        try:
+            status, _ = create_component(hr, name="QA second balance", code="QABAL", calculation_type="balance")
+            assert status == 422, f"a second balancing component was accepted ({status})"
+        finally:
+            delete_component_by_code(hr, "QABAL")
 
         browser.close()
 
@@ -107,11 +158,14 @@ def test_statutory_panel():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_statutory_panel
+# Test Case: test_single_balancing_component
 # Test Description:
-#   PR-058: the statutory limits panel shows PF 12% / 12% with a 15,000 ceiling and ESI 0.75% / 3.25% under 21,000.
+#   PR-052: "Balance of CTC" isn't offered for a new component, and the server refuses a second balancing component.
+#   Anything created is deleted.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read the statutory limits panel from the Components page data.
-#   3. Confirm PF employee / employer is "12% / 12%" and the PF wage ceiling is 15,000 a month.
-#   4. Confirm ESI employee / employer is "0.75% / 3.25%" and the ESI gross threshold is 21,000 a month.
+#   2. Open Salary Components and click New component.
+#   3. Confirm "Balance of CTC" isn't in the rule list.
+#   4. Send a create-component request directly with the balance rule.
+#   5. Confirm it returns 422.
+#   6. Clean up (runs even if the test fails): delete any QABAL component.

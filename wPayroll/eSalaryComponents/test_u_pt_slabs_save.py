@@ -3,9 +3,10 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import struct
 import time
+from contextlib import contextmanager
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -17,6 +18,12 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
+
+
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -82,33 +89,69 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
+
+
+def api(page: Page, method, path, data=None):
+    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
+    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
+                                  max_redirects=0)
+    try:
+        return response.status, response.json()
+    except Exception:
+        return response.status, response.text()
+
+
+def errors_of(body):
+    return body.get("errors", {}) if isinstance(body, dict) else {}
+
+
+SETTINGS_URL = f"{BASE_URL}/payroll/settings"
+
+
+def payroll_settings(hr: Page):
+    return props_at(hr, SETTINGS_URL)["settings"]
+
+
+def put_settings(hr: Page, values):
+    data = {k: v for k, v in values.items() if k not in ("id", "logo_url")}
+    status, body = api(hr, "PUT", "/payroll/settings", data)
+    assert status in (200, 302, 303), f"saving payroll settings failed: {status} {errors_of(body)}"
+
+
+@contextmanager
+def changed_settings(hr: Page, **changes):
+    """Payroll settings with the given changes for the test, restored afterwards."""
+    before = payroll_settings(hr)
+    put_settings(hr, {**before, **changes})
+    try:
+        yield
+    finally:
+        put_settings(hr, before)
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
 
 
-def components(hr: Page):
-    return props_at(hr, COMPONENTS_URL)["components"]
-
-
-def test_counts_match_table():
-    """PR-040: the tab counts (All rules, Earnings, Deductions, Contributions, Inactive) match the components."""
+# Runs on one xdist worker with the rest of its group (pytest -n N --dist loadgroup): it saves the organisation's PT slabs, which v also changes.
+@pytest.mark.xdist_group("hc_pt_slabs")
+def test_pt_slabs_save():
+    """PR-060: saving the Kerala PT slabs unchanged is accepted and keeps them as they were."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        rows = components(hr)
 
-        expected = {"All rules": len(rows),
-                    "Earnings": sum(c["type"] == "earning" and c["is_active"] for c in rows),
-                    "Deductions": sum(c["type"] == "deduction" and c["is_active"] for c in rows),
-                    "Contributions": sum(c["type"] == "employer_contribution" and c["is_active"] for c in rows),
-                    "Inactive": sum(not c["is_active"] for c in rows)}
-        goto(hr, COMPONENTS_URL)
-        text = hr.locator("main").inner_text()
-        shown = {label: int(re.search(rf"{label}\s+(\d+)", text).group(1)) for label in expected}
-        assert shown == expected
+        with changed_settings(hr, pt_state="Kerala", pt_enabled=True, pt_use_slabs=True):
+            rows = props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"]
+            goto(hr, COMPONENTS_URL)
+            status, body = api(hr, "PUT", "/payroll/components/pt-slabs", {"slabs": [{"up_to": r["to"], "tax": r["tax"]} for r in rows]})
+            assert status in (200, 302, 303), f"{status} {body}"
+            assert props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"] == rows
 
         browser.close()
 
@@ -116,13 +159,14 @@ def test_counts_match_table():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_counts_match_table
+# Test Case: test_pt_slabs_save
 # Test Description:
-#   PR-040: the tab counts (All rules, Earnings, Deductions, Contributions, Inactive) match the components.
+#   PR-060: saving the Kerala PT slabs unchanged is accepted and keeps them as they were.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read all the components from the page data and count: all, active earnings, active deductions, active
-#      contributions, inactive.
-#   3. Open Salary Components and read the numbers on the All rules, Earnings, Deductions, Contributions and Inactive
-#      tabs.
-#   4. Confirm the tab counts match.
+#   2. Save the settings with PT enabled, the state Kerala and PT slabs in use.
+#   3. Read the current PT slabs from the Components page.
+#   4. Send a save-slabs request with the same slabs unchanged.
+#   5. Confirm the request is accepted.
+#   6. Read the slabs again and confirm they are unchanged.
+#   7. Clean up (runs even if the test fails): save the original Payroll settings back.

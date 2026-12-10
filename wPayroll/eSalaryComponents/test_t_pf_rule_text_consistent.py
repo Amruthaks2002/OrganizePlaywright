@@ -1,12 +1,9 @@
 import base64
 import hashlib
 import hmac
-import json
 import os
 import struct
 import time
-from contextlib import contextmanager
-from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -18,21 +15,9 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-
-
-def api_headers(page: Page):
-    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
-    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
-    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
-
-
-def page_props(page: Page):
-    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
-
-
-def props_at(page: Page, url):
-    goto(page, url)
-    return page_props(page)
+# Dedicated QA employee for the proration tests. Its baseline is hire = relieving = 2024-01-01, which keeps it out
+# of every real pay run; a test opens the dates it needs and restores the baseline afterwards.
+QA_EMPLOYEE_ID = 247
 
 
 def dev_login(page: Page, role):
@@ -89,63 +74,35 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
-def api(page: Page, method, path, data=None):
-    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
-    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
-                                  max_redirects=0)
-    try:
-        return response.status, response.json()
-    except Exception:
-        return response.status, response.text()
-
-
-def errors_of(body):
-    return body.get("errors", {}) if isinstance(body, dict) else {}
-
-
 SETTINGS_URL = f"{BASE_URL}/payroll/settings"
-
-
-def payroll_settings(hr: Page):
-    return props_at(hr, SETTINGS_URL)["settings"]
-
-
-def put_settings(hr: Page, values):
-    data = {k: v for k, v in values.items() if k not in ("id", "logo_url")}
-    status, body = api(hr, "PUT", "/payroll/settings", data)
-    assert status in (200, 302, 303), f"saving payroll settings failed: {status} {errors_of(body)}"
-
-
-@contextmanager
-def changed_settings(hr: Page, **changes):
-    """Payroll settings with the given changes for the test, restored afterwards."""
-    before = payroll_settings(hr)
-    put_settings(hr, {**before, **changes})
-    try:
-        yield
-    finally:
-        put_settings(hr, before)
-
-
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
+TEMPLATES_URL = f"{BASE_URL}/payroll/templates"
+SALARIES_URL = f"{BASE_URL}/payroll/salaries"
 
 
-def test_pt_slabs_save():
-    """PR-060: saving the Kerala PT slabs unchanged is accepted and keeps them as they were."""
+def test_pf_rule_text_consistent():
+    """PR-059: PF is described the same way everywhere. The component's own rule says "12% of Basic + DA", so no
+    page may describe it as plain "12% of Basic" (components list, templates, salary page, settings).
+    Known bug: most pages say "12% of Basic". Fails until that's fixed."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        with changed_settings(hr, pt_state="Kerala", pt_enabled=True, pt_use_slabs=True):
-            rows = props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"]
-            goto(hr, COMPONENTS_URL)
-            status, body = api(hr, "PUT", "/payroll/components/pt-slabs", {"slabs": [{"up_to": r["to"], "tax": r["tax"]} for r in rows]})
-            assert status in (200, 302, 303), f"{status} {body}"
-            assert props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"] == rows
+        wrong = []
+        for url in (COMPONENTS_URL, TEMPLATES_URL, f"{SALARIES_URL}/{QA_EMPLOYEE_ID}", SETTINGS_URL):
+            goto(hr, url)
+            text = hr.locator("main").inner_text().lower()
+            if "12% of basic" in text.replace("12% of basic + da", "") or "12% of basic," in text:
+                wrong.append(url)
+        assert not wrong, f"PF described as 12% of Basic on {wrong}"
 
         browser.close()
 
@@ -153,14 +110,13 @@ def test_pt_slabs_save():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_pt_slabs_save
+# Test Case: test_pf_rule_text_consistent
 # Test Description:
-#   PR-060: saving the Kerala PT slabs unchanged is accepted and keeps them as they were.
+#   PR-059: PF is described the same way everywhere. The component's own rule says "12% of Basic + DA", so no page may
+#   describe it as plain "12% of Basic" (components list, templates, salary page, settings). Known bug: most pages say
+#   "12% of Basic". Fails until that's fixed.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Save the settings with PT enabled, the state Kerala and PT slabs in use.
-#   3. Read the current PT slabs from the Components page.
-#   4. Send a save-slabs request with the same slabs unchanged.
-#   5. Confirm the request is accepted.
-#   6. Read the slabs again and confirm they are unchanged.
-#   7. Clean up (runs even if the test fails): save the original Payroll settings back.
+#   2. Open each page in turn: Salary Components, Templates, the QA employee's salary page and Payroll Settings.
+#   3. On each, look for PF described as plain "12% of Basic" rather than "12% of Basic + DA".
+#   4. Confirm no page uses the plain wording; the failure message lists any that do.

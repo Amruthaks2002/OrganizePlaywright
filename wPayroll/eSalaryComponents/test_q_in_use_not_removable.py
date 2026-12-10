@@ -96,7 +96,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -243,6 +247,8 @@ def scheduled_revision(hr: Page, annual_ctc, effective_from, user_id=QA_EMPLOYEE
             api(hr, "DELETE", f"/payroll/salaries/{user_id}/revisions/{revision['id']}")
 
 
+# Runs on one xdist worker with the rest of its group (pytest -n N --dist loadgroup): it changes the QA employee's dates and salary, which e and n also use.
+@pytest.mark.xdist_group("hc_salaries")
 def test_in_use_not_removable():
     """PR-056: a component used by a salary can't be switched off or deleted. Uses a QA component on a future-dated
     revision (cancelled afterwards); anything switched off is switched back on."""

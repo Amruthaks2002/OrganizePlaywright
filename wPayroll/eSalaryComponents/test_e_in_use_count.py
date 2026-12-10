@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import struct
 import time
@@ -15,9 +16,15 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-# Dedicated QA employee for the proration tests. Its baseline is hire = relieving = 2024-01-01, which keeps it out
-# of every real pay run; a test opens the dates it needs and restores the baseline afterwards.
-QA_EMPLOYEE_ID = 247
+
+
+def page_props(page: Page):
+    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
+
+
+def props_at(page: Page, url):
+    goto(page, url)
+    return page_props(page)
 
 
 def dev_login(page: Page, role):
@@ -74,31 +81,39 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
-SETTINGS_URL = f"{BASE_URL}/payroll/settings"
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
-TEMPLATES_URL = f"{BASE_URL}/payroll/templates"
+
+
+def components(hr: Page):
+    return props_at(hr, COMPONENTS_URL)["components"]
+
+
+def component_by_code(hr: Page, code):
+    return next((c for c in components(hr) if c["code"] == code), None)
+
+
 SALARIES_URL = f"{BASE_URL}/payroll/salaries"
 
 
-def test_pf_rule_text_consistent():
-    """PR-059: PF is described the same way everywhere. The component's own rule says "12% of Basic + DA", so no
-    page may describe it as plain "12% of Basic" (components list, templates, salary page, settings).
-    Known bug: most pages say "12% of Basic". Fails until that's fixed."""
+# Runs on one xdist worker with the rest of its group (pytest -n N --dist loadgroup): it compares Basic's in-use count with the salaried employees, which n and q change.
+@pytest.mark.xdist_group("hc_salaries")
+def test_in_use_count():
+    """PR-044: Basic's "in use" count equals the number of employees with an active salary (every salary has Basic).
+    Known bug: superseded revisions are counted too (seen as "2 staff" for 1 employee). Fails until that's fixed."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        wrong = []
-        for url in (COMPONENTS_URL, TEMPLATES_URL, f"{SALARIES_URL}/{QA_EMPLOYEE_ID}", SETTINGS_URL):
-            goto(hr, url)
-            text = hr.locator("main").inner_text().lower()
-            if "12% of basic" in text.replace("12% of basic + da", "") or "12% of basic," in text:
-                wrong.append(url)
-        assert not wrong, f"PF described as 12% of Basic on {wrong}"
+        with_salary = props_at(hr, SALARIES_URL)["stats"]["with_salary"]
+        assert component_by_code(hr, "BASIC")["in_use_count"] == with_salary
 
         browser.close()
 
@@ -106,13 +121,12 @@ def test_pf_rule_text_consistent():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_pf_rule_text_consistent
+# Test Case: test_in_use_count
 # Test Description:
-#   PR-059: PF is described the same way everywhere. The component's own rule says "12% of Basic + DA", so no page may
-#   describe it as plain "12% of Basic" (components list, templates, salary page, settings). Known bug: most pages say
-#   "12% of Basic". Fails until that's fixed.
+#   PR-044: Basic's "in use" count equals the number of employees with an active salary (every salary has Basic).
+#   Known bug: superseded revisions are counted too (seen as "2 staff" for 1 employee). Fails until that's fixed.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Open each page in turn: Salary Components, Templates, the QA employee's salary page and Payroll Settings.
-#   3. On each, look for PF described as plain "12% of Basic" rather than "12% of Basic + DA".
-#   4. Confirm no page uses the plain wording; the failure message lists any that do.
+#   2. Open Employee Salaries and read the number of employees with a salary.
+#   3. Read the Basic component's "in use" count.
+#   4. Confirm the two numbers are equal.

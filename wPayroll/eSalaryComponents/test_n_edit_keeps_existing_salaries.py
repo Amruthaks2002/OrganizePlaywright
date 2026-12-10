@@ -96,7 +96,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -251,6 +255,8 @@ def scheduled_revision(hr: Page, annual_ctc, effective_from, user_id=QA_EMPLOYEE
             api(hr, "DELETE", f"/payroll/salaries/{user_id}/revisions/{revision['id']}")
 
 
+# Runs on one xdist worker with the rest of its group (pytest -n N --dist loadgroup): it changes the QA employee's dates and salary, which e and q also use.
+@pytest.mark.xdist_group("hc_salaries")
 def test_edit_keeps_existing_salaries():
     """PR-053: changing a custom component's amount (1,000 -> 3,000) doesn't change a salary that already uses it -
     the salary keeps its own copy until it's revised. Uses a future-dated revision that's cancelled afterwards."""

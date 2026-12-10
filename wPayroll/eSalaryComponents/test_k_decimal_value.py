@@ -3,9 +3,10 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import struct
 import time
+from contextlib import contextmanager
+from urllib.parse import unquote
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
@@ -17,6 +18,12 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
+
+
+def api_headers(page: Page):
+    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
+    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
+    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -82,36 +89,85 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
+def api(page: Page, method, path, data=None):
+    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
+    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
+                                  max_redirects=0)
+    try:
+        return response.status, response.json()
+    except Exception:
+        return response.status, response.text()
+
+
+def errors_of(body):
+    return body.get("errors", {}) if isinstance(body, dict) else {}
+
+
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
+QA_PREFIX = "QA Payroll"
 
 
 def components(hr: Page):
     return props_at(hr, COMPONENTS_URL)["components"]
 
 
-def test_tabs_filter():
-    """PR-041: the Earnings, Deductions and Contributions tabs show only components of that classification."""
+def component_by_code(hr: Page, code):
+    return next((c for c in components(hr) if c["code"] == code), None)
+
+
+def component_data(**fields):
+    data = {"name": "", "code": "", "type": "earning", "calculation_type": "fixed", "value": 0, "is_taxable": True,
+            "is_prorated": True, "display_order": 90, "description": ""}
+    data.update(fields)
+    return data
+
+
+def create_component(hr: Page, **fields):
+    """Creates a component through the API and returns (status, body)."""
+    goto(hr, COMPONENTS_URL)
+    return api(hr, "POST", "/payroll/components", component_data(**fields))
+
+
+def delete_component_by_code(hr: Page, code):
+    found = component_by_code(hr, code)
+    if found:
+        api(hr, "DELETE", f"/payroll/components/{found['id']}")
+
+
+@contextmanager
+def qa_component(hr: Page, **fields):
+    """A QA component for the test (unique name / code), deleted afterwards. Yields the component."""
+    from utils.onboarding_helper import unique_tag
+    tag = unique_tag().upper()
+    fields = {"name": f"{QA_PREFIX} {tag}", "code": f"QA{tag}"[:10], **fields}
+    status, body = create_component(hr, **fields)
+    assert status in (200, 302, 303), f"creating component failed: {status} {errors_of(body)}"
+    try:
+        yield component_by_code(hr, fields["code"])
+    finally:
+        delete_component_by_code(hr, fields["code"])
+        # a component that was ever on a salary (even a cancelled one) can't be deleted, so switch it off instead
+        left = component_by_code(hr, fields["code"])
+        if left and left["is_active"]:
+            api(hr, "PATCH", f"/payroll/components/{left['id']}/toggle")
+
+
+def test_decimal_value():
+    """PR-050: a decimal value (0.75 % of Gross) is accepted and kept exactly. Deleted afterwards."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        rows = components(hr)
 
-        goto(hr, COMPONENTS_URL)
-        for tab, kind in (("Earnings", "earning"), ("Deductions", "deduction"), ("Contributions", "employer_contribution")):
-            hr.locator("main").get_by_role("tab", name=re.compile(rf"^{tab}")).click()
-            hr.wait_for_timeout(500)
-            # the second table on the page is the PT slabs
-            table = hr.locator("main table").first.locator("tbody tr")
-            shown = table.count()
-            assert shown == sum(c["type"] == kind and c["is_active"] for c in rows), tab
-            # the count above already rules out extras
-            for c in rows:
-                if c["type"] == kind and c["is_active"]:
-                    assert table.filter(has_text=c["name"]).count() >= 1, f"{c['name']} missing from {tab}"
+        with qa_component(hr, type="deduction", calculation_type="percent_of_gross", value=0.75) as component:
+            assert component["value"] == 0.75
 
         browser.close()
 
@@ -119,12 +175,11 @@ def test_tabs_filter():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_tabs_filter
+# Test Case: test_decimal_value
 # Test Description:
-#   PR-041: the Earnings, Deductions and Contributions tabs show only components of that classification.
+#   PR-050: a decimal value (0.75 % of Gross) is accepted and kept exactly. Deleted afterwards.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read all the components from the page data.
-#   3. Open Salary Components and click the Earnings tab.
-#   4. Confirm the table's row count equals the number of active earnings, and each of them is listed.
-#   5. Repeat for the Deductions tab and the Contributions tab.
+#   2. Create a QA deduction component as 0.75 % of Gross.
+#   3. Read it back and confirm the value is exactly 0.75.
+#   4. Clean up (runs even if the test fails): delete the component.

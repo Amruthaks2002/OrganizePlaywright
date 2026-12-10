@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import hmac
-import json
 import os
 import struct
 import time
@@ -23,15 +22,6 @@ def api_headers(page: Page):
     # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
     token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
     return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
-
-
-def page_props(page: Page):
-    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
-
-
-def props_at(page: Page, url):
-    goto(page, url)
-    return page_props(page)
 
 
 def dev_login(page: Page, role):
@@ -88,7 +78,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -102,15 +96,11 @@ def api(page: Page, method, path, data=None):
         return response.status, response.text()
 
 
+def errors_of(body):
+    return body.get("errors", {}) if isinstance(body, dict) else {}
+
+
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
-
-
-def components(hr: Page):
-    return props_at(hr, COMPONENTS_URL)["components"]
-
-
-def component_by_code(hr: Page, code):
-    return next((c for c in components(hr) if c["code"] == code), None)
 
 
 def component_data(**fields):
@@ -120,27 +110,20 @@ def component_data(**fields):
     return data
 
 
-def update_component(hr: Page, component, **changes):
-    data = component_data(**{k: component[k] for k in ("name", "code", "type", "calculation_type", "value",
-                                                       "is_taxable", "is_prorated", "display_order")},
-                          description=component.get("description") or "")
-    data.update(changes)
-    return api(hr, "PUT", f"/payroll/components/{component['id']}", data)
+def create_component(hr: Page, **fields):
+    """Creates a component through the API and returns (status, body)."""
+    goto(hr, COMPONENTS_URL)
+    return api(hr, "POST", "/payroll/components", component_data(**fields))
 
 
-def test_system_code_locked():
-    """PR-054: a system component's code can't be changed (the calculator relies on it) - renaming PT to PTQA is
-    refused. Likely to fail: the code field is editable. A changed code is put back straight away."""
+def test_name_code_required():
+    """PR-046: a component without a name or code is refused with "required" errors."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        pt = component_by_code(hr, "PT")
 
-        status, _ = update_component(hr, pt, code="PTQA")
-        changed = component_by_code(hr, "PTQA")
-        if changed:
-            update_component(hr, changed, code="PT")
-        assert not changed, f"the PT code was changed ({status})"
+        status, body = create_component(hr, name="", code="")
+        assert status == 422 and {"name", "code"} <= set(errors_of(body)), f"{status} {body}"
 
         browser.close()
 
@@ -148,13 +131,10 @@ def test_system_code_locked():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_system_code_locked
+# Test Case: test_name_code_required
 # Test Description:
-#   PR-054: a system component's code can't be changed (the calculator relies on it) - renaming PT to PTQA is refused.
-#   Likely to fail: the code field is editable. A changed code is put back straight away.
+#   PR-046: a component without a name or code is refused with "required" errors.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read the PT system component.
-#   3. Send an update request changing its code to PTQA.
-#   4. Look up a component with the code PTQA; if one exists, change the code back to PT straight away.
-#   5. Confirm the code was not changed.
+#   2. Send a create-component request with an empty name and code.
+#   3. Confirm it returns 422 with errors on both name and code.

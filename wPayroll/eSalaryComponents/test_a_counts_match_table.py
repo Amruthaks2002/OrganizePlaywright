@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
+import re
 import struct
 import time
 
@@ -15,6 +17,15 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
+
+
+def page_props(page: Page):
+    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
+
+
+def props_at(page: Page, url):
+    goto(page, url)
+    return page_props(page)
 
 
 def dev_login(page: Page, role):
@@ -71,28 +82,39 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
 
 
-def test_search():
-    """PR-042: searching by code (PF_EMP), name (HRA) or formula (% of Gross) shows only the matching components."""
+def components(hr: Page):
+    return props_at(hr, COMPONENTS_URL)["components"]
+
+
+def test_counts_match_table():
+    """PR-040: the tab counts (All rules, Earnings, Deductions, Contributions, Inactive) match the components."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-
+        # the rows and the page come from the same page load, so components created or deleted by tests running in
+        # parallel can't make them disagree
         goto(hr, COMPONENTS_URL)
-        search = hr.get_by_placeholder("Filter by name, code or formula…")
-        for term, must_include, must_exclude in (("PF_EMP", "PF_EMP", "HRA"), ("HRA", "HRA", "PF_EMP"),
-                                                 ("% of Gross", "ESI_EMP", "BASIC")):
-            search.fill(term)
-            hr.wait_for_timeout(500)
-            rows = hr.locator("main tbody tr")
-            assert rows.filter(has_text=must_include).count() >= 1, f"{term}: {must_include} missing"
-            assert rows.filter(has_text=must_exclude).count() == 0, f"{term}: {must_exclude} still listed"
+        rows = page_props(hr)["components"]
+
+        expected = {"All rules": len(rows),
+                    "Earnings": sum(c["type"] == "earning" and c["is_active"] for c in rows),
+                    "Deductions": sum(c["type"] == "deduction" and c["is_active"] for c in rows),
+                    "Contributions": sum(c["type"] == "employer_contribution" and c["is_active"] for c in rows),
+                    "Inactive": sum(not c["is_active"] for c in rows)}
+        text = hr.locator("main").inner_text()
+        shown = {label: int(re.search(rf"{label}\s+(\d+)", text).group(1)) for label in expected}
+        assert shown == expected
 
         browser.close()
 
@@ -100,12 +122,13 @@ def test_search():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_search
+# Test Case: test_counts_match_table
 # Test Description:
-#   PR-042: searching by code (PF_EMP), name (HRA) or formula (% of Gross) shows only the matching components.
+#   PR-040: the tab counts (All rules, Earnings, Deductions, Contributions, Inactive) match the components.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Open Salary Components and type "PF_EMP" in the filter box.
-#   3. Confirm PF_EMP is listed and HRA is not.
-#   4. Type "HRA" and confirm HRA is listed and PF_EMP is not.
-#   5. Type "% of Gross" and confirm ESI_EMP is listed and BASIC is not.
+#   2. Read all the components from the page data and count: all, active earnings, active deductions, active
+#      contributions, inactive.
+#   3. Open Salary Components and read the numbers on the All rules, Earnings, Deductions, Contributions and Inactive
+#      tabs.
+#   4. Confirm the tab counts match.

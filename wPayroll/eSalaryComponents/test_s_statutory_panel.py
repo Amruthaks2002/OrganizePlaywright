@@ -5,12 +5,10 @@ import json
 import os
 import struct
 import time
-from urllib.parse import unquote
 
 import pytest
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Page, sync_playwright
 from utils.learning_helper import BASE_URL, goto, settle
-from utils.onboarding_helper import unique_tag
 
 
 # Admin Payroll pages sit behind an authenticator check. The tests reuse a verified HR session saved here; when it
@@ -18,15 +16,6 @@ from utils.onboarding_helper import unique_tag
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-# Dedicated QA employee for the proration tests. Its baseline is hire = relieving = 2024-01-01, which keeps it out
-# of every real pay run; a test opens the dates it needs and restores the baseline afterwards.
-QA_EMPLOYEE_ID = 247
-
-
-def api_headers(page: Page):
-    # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
-    token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
-    return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
 
 
 def page_props(page: Page):
@@ -92,65 +81,29 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
-def api(page: Page, method, path, data=None):
-    """(status, body) of a JSON request; validation errors come back as 422 with an `errors` dict."""
-    response = page.request.fetch(f"{BASE_URL}{path}", method=method, data=data, headers=api_headers(page),
-                                  max_redirects=0)
-    try:
-        return response.status, response.json()
-    except Exception:
-        return response.status, response.text()
-
-
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
-TEMPLATES_URL = f"{BASE_URL}/payroll/templates"
-QA_PREFIX = "QA Payroll"
 
 
-def components(hr: Page):
-    return props_at(hr, COMPONENTS_URL)["components"]
-
-
-def component_by_code(hr: Page, code):
-    return next((c for c in components(hr) if c["code"] == code), None)
-
-
-def delete_component_by_code(hr: Page, code):
-    found = component_by_code(hr, code)
-    if found:
-        api(hr, "DELETE", f"/payroll/components/{found['id']}")
-
-
-SALARIES_URL = f"{BASE_URL}/payroll/salaries"
-
-
-def test_create_earning():
-    """PR-045: a custom fixed earning of 1,000 created from the New component dialog is listed and offered on the
-    template and assign-salary forms. Deleted afterwards."""
+def test_statutory_panel():
+    """PR-058: the statutory limits panel shows PF 12% / 12% with a 15,000 ceiling and ESI 0.75% / 3.25% under
+    21,000."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        tag = unique_tag().upper()
-        name, code = f"{QA_PREFIX} {tag}", f"QA{tag}"[:10]
 
-        try:
-            goto(hr, COMPONENTS_URL)
-            hr.locator("main").get_by_role("button", name="New component").click()
-            hr.locator("#c-name").fill(name)
-            hr.locator("#c-code").fill(code)
-            hr.locator("#c-value").fill("1000")
-            hr.get_by_role("button", name="Create component").click()
-            expect(hr.locator("main tbody tr").filter(has_text=code)).to_have_count(1, timeout=10000)
-            created = next(c for c in components(hr) if c["code"] == code)
-            assert (created["type"], created["calculation_type"], created["value"]) == ("earning", "fixed", 1000)
-            assert code in [c["code"] for c in props_at(hr, f"{TEMPLATES_URL}/create")["components"]]
-            assert code in [c["code"] for c in props_at(hr, f"{SALARIES_URL}/{QA_EMPLOYEE_ID}/assign")["components"]]
-        finally:
-            delete_component_by_code(hr, code)
+        panel = {row["label"]: row["value"] for row in props_at(hr, COMPONENTS_URL)["statutory"]}
+        assert panel["PF employee / employer"] == "12% / 12%"
+        assert panel["PF wage ceiling"] == "₹15,000 / mo"
+        assert panel["ESI employee / employer"] == "0.75% / 3.25%"
+        assert panel["ESI gross threshold"] == "₹21,000 / mo"
 
         browser.close()
 
@@ -158,16 +111,11 @@ def test_create_earning():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_create_earning
+# Test Case: test_statutory_panel
 # Test Description:
-#   PR-045: a custom fixed earning of 1,000 created from the New component dialog is listed and offered on the
-#   template and assign-salary forms. Deleted afterwards.
+#   PR-058: the statutory limits panel shows PF 12% / 12% with a 15,000 ceiling and ESI 0.75% / 3.25% under 21,000.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Open Salary Components and click New component.
-#   3. Enter a unique QA name and code, a value of 1000 and click Create component.
-#   4. Confirm exactly one row with that code appears.
-#   5. Confirm it was saved as a fixed earning of 1,000.
-#   6. Confirm it is offered on the New template form.
-#   7. Confirm it is offered on the QA employee's assign-salary form.
-#   8. Clean up (runs even if the test fails): delete the component.
+#   2. Read the statutory limits panel from the Components page data.
+#   3. Confirm PF employee / employer is "12% / 12%" and the PF wage ceiling is 15,000 a month.
+#   4. Confirm ESI employee / employer is "0.75% / 3.25%" and the ESI gross threshold is 21,000 a month.

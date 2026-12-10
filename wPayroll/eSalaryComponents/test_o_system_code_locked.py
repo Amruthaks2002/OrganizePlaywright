@@ -5,7 +5,6 @@ import json
 import os
 import struct
 import time
-from contextlib import contextmanager
 from urllib.parse import unquote
 
 import pytest
@@ -18,9 +17,6 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-# Dedicated QA employee for the proration tests. Its baseline is hire = relieving = 2024-01-01, which keeps it out
-# of every real pay run; a test opens the dates it needs and restores the baseline afterwards.
-QA_EMPLOYEE_ID = 247
 
 
 def api_headers(page: Page):
@@ -92,7 +88,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -106,12 +106,7 @@ def api(page: Page, method, path, data=None):
         return response.status, response.text()
 
 
-def errors_of(body):
-    return body.get("errors", {}) if isinstance(body, dict) else {}
-
-
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
-QA_PREFIX = "QA Payroll"
 
 
 def components(hr: Page):
@@ -129,54 +124,27 @@ def component_data(**fields):
     return data
 
 
-def create_component(hr: Page, **fields):
-    """Creates a component through the API and returns (status, body)."""
-    goto(hr, COMPONENTS_URL)
-    return api(hr, "POST", "/payroll/components", component_data(**fields))
+def update_component(hr: Page, component, **changes):
+    data = component_data(**{k: component[k] for k in ("name", "code", "type", "calculation_type", "value",
+                                                       "is_taxable", "is_prorated", "display_order")},
+                          description=component.get("description") or "")
+    data.update(changes)
+    return api(hr, "PUT", f"/payroll/components/{component['id']}", data)
 
 
-def delete_component_by_code(hr: Page, code):
-    found = component_by_code(hr, code)
-    if found:
-        api(hr, "DELETE", f"/payroll/components/{found['id']}")
-
-
-@contextmanager
-def qa_component(hr: Page, **fields):
-    """A QA component for the test (unique name / code), deleted afterwards. Yields the component."""
-    from utils.onboarding_helper import unique_tag
-    tag = unique_tag().upper()
-    fields = {"name": f"{QA_PREFIX} {tag}", "code": f"QA{tag}"[:10], **fields}
-    status, body = create_component(hr, **fields)
-    assert status in (200, 302, 303), f"creating component failed: {status} {errors_of(body)}"
-    try:
-        yield component_by_code(hr, fields["code"])
-    finally:
-        delete_component_by_code(hr, fields["code"])
-        # a component that was ever on a salary (even a cancelled one) can't be deleted, so switch it off instead
-        left = component_by_code(hr, fields["code"])
-        if left and left["is_active"]:
-            api(hr, "PATCH", f"/payroll/components/{left['id']}/toggle")
-
-
-SALARIES_URL = f"{BASE_URL}/payroll/salaries"
-
-
-def test_toggle_inactive():
-    """PR-055: switching a custom component off moves it to Inactive and off the assign-salary form; switching it
-    back on brings it back. Deleted afterwards."""
+def test_system_code_locked():
+    """PR-054: a system component's code can't be changed (the calculator relies on it) - renaming PT to PTQA is
+    refused. Likely to fail: the code field is editable. A changed code is put back straight away."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        offered = lambda code: code in [c["code"] for c in props_at(hr, f"{SALARIES_URL}/{QA_EMPLOYEE_ID}/assign")["components"]]
+        pt = component_by_code(hr, "PT")
 
-        with qa_component(hr) as component:
-            api(hr, "PATCH", f"/payroll/components/{component['id']}/toggle")
-            assert not component_by_code(hr, component["code"])["is_active"]
-            assert not offered(component["code"])
-            api(hr, "PATCH", f"/payroll/components/{component['id']}/toggle")
-            assert component_by_code(hr, component["code"])["is_active"]
-            assert offered(component["code"])
+        status, _ = update_component(hr, pt, code="PTQA")
+        changed = component_by_code(hr, "PTQA")
+        if changed:
+            update_component(hr, changed, code="PT")
+        assert not changed, f"the PT code was changed ({status})"
 
         browser.close()
 
@@ -184,15 +152,13 @@ def test_toggle_inactive():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_toggle_inactive
+# Test Case: test_system_code_locked
 # Test Description:
-#   PR-055: switching a custom component off moves it to Inactive and off the assign-salary form; switching it back on
-#   brings it back. Deleted afterwards.
+#   PR-054: a system component's code can't be changed (the calculator relies on it) - renaming PT to PTQA is refused.
+#   Likely to fail: the code field is editable. A changed code is put back straight away.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Create a QA component.
-#   3. Switch the component off.
-#   4. Confirm it is inactive and not offered on the QA employee's assign-salary form.
-#   5. Switch it back on.
-#   6. Confirm it is active and offered on the form again.
-#   7. Clean up (runs even if the test fails): delete the component.
+#   2. Read the PT system component.
+#   3. Send an update request changing its code to PTQA.
+#   4. Look up a component with the code PTQA; if one exists, change the code back to PT straight away.
+#   5. Confirm the code was not changed.

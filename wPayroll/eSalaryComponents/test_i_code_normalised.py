@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import struct
 import time
@@ -22,6 +23,15 @@ def api_headers(page: Page):
     # the meta csrf token goes stale after the SPA login, the XSRF cookie doesn't
     token = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "XSRF-TOKEN"))
     return {"X-XSRF-TOKEN": token, "X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
+
+
+def page_props(page: Page):
+    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
+
+
+def props_at(page: Page, url):
+    goto(page, url)
+    return page_props(page)
 
 
 def dev_login(page: Page, role):
@@ -78,7 +88,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -92,11 +106,11 @@ def api(page: Page, method, path, data=None):
         return response.status, response.text()
 
 
-def errors_of(body):
-    return body.get("errors", {}) if isinstance(body, dict) else {}
-
-
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
+
+
+def components(hr: Page):
+    return props_at(hr, COMPONENTS_URL)["components"]
 
 
 def component_data(**fields):
@@ -112,14 +126,23 @@ def create_component(hr: Page, **fields):
     return api(hr, "POST", "/payroll/components", component_data(**fields))
 
 
-def test_name_code_required():
-    """PR-046: a component without a name or code is refused with "required" errors."""
+def test_code_normalised():
+    """PR-048: a code typed with spaces and lowercase ("qa norm x") is either refused or saved normalised
+    (upper case, no spaces). Deleted afterwards."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        status, body = create_component(hr, name="", code="")
-        assert status == 422 and {"name", "code"} <= set(errors_of(body)), f"{status} {body}"
+        status, body = create_component(hr, name="QA normalise code", code="qa norm x")
+        saved = [c for c in components(hr) if c["name"] == "QA normalise code"]
+        try:
+            if saved:
+                assert saved[0]["code"] == saved[0]["code"].upper() and " " not in saved[0]["code"], saved[0]["code"]
+            else:
+                assert status == 422, f"{status} {body}"
+        finally:
+            for c in saved:
+                api(hr, "DELETE", f"/payroll/components/{c['id']}")
 
         browser.close()
 
@@ -127,10 +150,13 @@ def test_name_code_required():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_name_code_required
+# Test Case: test_code_normalised
 # Test Description:
-#   PR-046: a component without a name or code is refused with "required" errors.
+#   PR-048: a code typed with spaces and lowercase ("qa norm x") is either refused or saved normalised (upper case, no
+#   spaces). Deleted afterwards.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Send a create-component request with an empty name and code.
-#   3. Confirm it returns 422 with errors on both name and code.
+#   2. Send a create-component request with the name "QA normalise code" and the code "qa norm x".
+#   3. If it was saved, confirm the saved code is upper case with no spaces.
+#   4. If it wasn't saved, confirm the request returned 422.
+#   5. Clean up (runs even if the test fails): delete the component if it was created.

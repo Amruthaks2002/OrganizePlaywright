@@ -88,7 +88,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -100,6 +104,10 @@ def api(page: Page, method, path, data=None):
         return response.status, response.json()
     except Exception:
         return response.status, response.text()
+
+
+def errors_of(body):
+    return body.get("errors", {}) if isinstance(body, dict) else {}
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
@@ -132,21 +140,22 @@ def delete_component_by_code(hr: Page, code):
         api(hr, "DELETE", f"/payroll/components/{found['id']}")
 
 
-def test_single_balancing_component():
-    """PR-052: "Balance of CTC" isn't offered for a new component, and the server refuses a second balancing
-    component. Anything created is deleted."""
+def test_value_limits():
+    """PR-049: a negative value, or more than 100 for a percentage rule, is refused.
+    Likely to fail: 150 % of Basic was accepted during exploration. Anything created is deleted."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        goto(hr, COMPONENTS_URL)
-        hr.locator("main").get_by_role("button", name="New component").click()
-        assert "Balance of CTC" not in hr.locator("#c-calc option").all_inner_texts()
         try:
-            status, _ = create_component(hr, name="QA second balance", code="QABAL", calculation_type="balance")
-            assert status == 422, f"a second balancing component was accepted ({status})"
+            status, body = create_component(hr, name="QA negative", code="QANEG", value=-5)
+            assert status == 422 and "value" in errors_of(body), f"negative value: {status}"
+            status, body = create_component(hr, name="QA over 100", code="QAOVER", calculation_type="percent_of_basic",
+                                            value=150)
+            assert status == 422 and "value" in errors_of(body), f"150 % accepted: {status}"
         finally:
-            delete_component_by_code(hr, "QABAL")
+            delete_component_by_code(hr, "QANEG")
+            delete_component_by_code(hr, "QAOVER")
 
         browser.close()
 
@@ -154,14 +163,14 @@ def test_single_balancing_component():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_single_balancing_component
+# Test Case: test_value_limits
 # Test Description:
-#   PR-052: "Balance of CTC" isn't offered for a new component, and the server refuses a second balancing component.
-#   Anything created is deleted.
+#   PR-049: a negative value, or more than 100 for a percentage rule, is refused. Likely to fail: 150 % of Basic was
+#   accepted during exploration. Anything created is deleted.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Open Salary Components and click New component.
-#   3. Confirm "Balance of CTC" isn't in the rule list.
-#   4. Send a create-component request directly with the balance rule.
-#   5. Confirm it returns 422.
-#   6. Clean up (runs even if the test fails): delete any QABAL component.
+#   2. Send a create-component request with a value of -5.
+#   3. Confirm it returns 422 with a value error.
+#   4. Send another as a % of Basic rule with a value of 150.
+#   5. Confirm it returns 422 with a value error.
+#   6. Clean up (runs even if the test fails): delete any QANEG or QAOVER component.

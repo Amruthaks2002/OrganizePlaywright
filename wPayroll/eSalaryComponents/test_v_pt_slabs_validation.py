@@ -89,7 +89,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -107,81 +111,55 @@ def errors_of(body):
     return body.get("errors", {}) if isinstance(body, dict) else {}
 
 
-COMPONENTS_URL = f"{BASE_URL}/payroll/components"
-QA_PREFIX = "QA Payroll"
+SETTINGS_URL = f"{BASE_URL}/payroll/settings"
 
 
-def components(hr: Page):
-    return props_at(hr, COMPONENTS_URL)["components"]
+def payroll_settings(hr: Page):
+    return props_at(hr, SETTINGS_URL)["settings"]
 
 
-def component_by_code(hr: Page, code):
-    return next((c for c in components(hr) if c["code"] == code), None)
-
-
-def component_data(**fields):
-    data = {"name": "", "code": "", "type": "earning", "calculation_type": "fixed", "value": 0, "is_taxable": True,
-            "is_prorated": True, "display_order": 90, "description": ""}
-    data.update(fields)
-    return data
-
-
-def create_component(hr: Page, **fields):
-    """Creates a component through the API and returns (status, body)."""
-    goto(hr, COMPONENTS_URL)
-    return api(hr, "POST", "/payroll/components", component_data(**fields))
-
-
-def delete_component_by_code(hr: Page, code):
-    found = component_by_code(hr, code)
-    if found:
-        api(hr, "DELETE", f"/payroll/components/{found['id']}")
+def put_settings(hr: Page, values):
+    data = {k: v for k, v in values.items() if k not in ("id", "logo_url")}
+    status, body = api(hr, "PUT", "/payroll/settings", data)
+    assert status in (200, 302, 303), f"saving payroll settings failed: {status} {errors_of(body)}"
 
 
 @contextmanager
-def qa_component(hr: Page, **fields):
-    """A QA component for the test (unique name / code), deleted afterwards. Yields the component."""
-    from utils.onboarding_helper import unique_tag
-    tag = unique_tag().upper()
-    fields = {"name": f"{QA_PREFIX} {tag}", "code": f"QA{tag}"[:10], **fields}
-    status, body = create_component(hr, **fields)
-    assert status in (200, 302, 303), f"creating component failed: {status} {errors_of(body)}"
+def changed_settings(hr: Page, **changes):
+    """Payroll settings with the given changes for the test, restored afterwards."""
+    before = payroll_settings(hr)
+    put_settings(hr, {**before, **changes})
     try:
-        yield component_by_code(hr, fields["code"])
+        yield
     finally:
-        delete_component_by_code(hr, fields["code"])
-        # a component that was ever on a salary (even a cancelled one) can't be deleted, so switch it off instead
-        left = component_by_code(hr, fields["code"])
-        if left and left["is_active"]:
-            api(hr, "PATCH", f"/payroll/components/{left['id']}/toggle")
+        put_settings(hr, before)
 
 
-LABELS = {"fixed": "Fixed amount (monthly)", "percent_of_basic": "% of Basic", "percent_of_ctc": "% of CTC",
-          "percent_of_gross": "% of Gross"}
+COMPONENTS_URL = f"{BASE_URL}/payroll/components"
 
 
-def test_types_and_rules():
-    """PR-051: every classification (earning, deduction, reimbursement, employer contribution) saves with every rule
-    (fixed, % of Basic, % of CTC, % of Gross), and the list shows the right rule label - except an earning as a % of
-    Gross, which the app refuses by design (gross is made of the earnings). Each is deleted afterwards."""
+# Runs on one xdist worker with the rest of its group (pytest -n N --dist loadgroup): it changes the organisation's PT slabs, which u also saves.
+@pytest.mark.xdist_group("hc_pt_slabs")
+def test_pt_slabs_validation():
+    """PR-061: PT slabs that overlap, have a negative amount or don't end open-ended are refused, and the slabs stay as they
+    were (put back if one is saved)."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        refused = []
-        for kind in ("earning", "deduction", "reimbursement", "employer_contribution"):
-            for rule, label in LABELS.items():
-                if (kind, rule) == ("earning", "percent_of_gross"):
-                    status, body = create_component(hr, name="QA earning of gross", code="QAEOG", calculation_type=rule, value=5)
-                    delete_component_by_code(hr, "QAEOG")
-                    assert status == 422 and "calculation_type" in errors_of(body), status
-                    continue
-                try:
-                    with qa_component(hr, type=kind, calculation_type=rule, value=5) as component:
-                        assert (component["type"], component["calculation_type_label"]) == (kind, label)
-                except AssertionError as error:
-                    refused.append((kind, rule, str(error)[:120]))
-        assert not refused, refused
+        with changed_settings(hr, pt_state="Kerala", pt_enabled=True, pt_use_slabs=True):
+            rows = props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"]
+            bad = {"overlap": [{"up_to": 20000, "tax": 0}, {"up_to": 15000, "tax": 300}, {"up_to": None, "tax": 500}],
+                   "negative": [{"up_to": 11999, "tax": -10}, {"up_to": None, "tax": 500}],
+                   "not open-ended": [{"up_to": 11999, "tax": 0}, {"up_to": 20000, "tax": 500}]}
+            goto(hr, COMPONENTS_URL)
+            try:
+                accepted = [name for name, slabs in bad.items()
+                            if api(hr, "PUT", "/payroll/components/pt-slabs", {"slabs": slabs})[0] != 422]
+                assert not accepted, f"invalid slabs accepted: {accepted}"
+            finally:
+                if props_at(hr, COMPONENTS_URL)["ptSlabs"]["rows"] != rows:
+                    api(hr, "PUT", "/payroll/components/pt-slabs", {"slabs": [{"up_to": r["to"], "tax": r["tax"]} for r in rows]})
 
         browser.close()
 
@@ -189,17 +167,17 @@ def test_types_and_rules():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_types_and_rules
+# Test Case: test_pt_slabs_validation
 # Test Description:
-#   PR-051: every classification (earning, deduction, reimbursement, employer contribution) saves with every rule
-#   (fixed, % of Basic, % of CTC, % of Gross), and the list shows the right rule label - except an earning as a % of
-#   Gross, which the app refuses by design (gross is made of the earnings). Each is deleted afterwards.
+#   PR-061: PT slabs that overlap, have a negative amount or don't end open-ended are refused, and the slabs stay as
+#   they were (put back if one is saved).
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. For each classification (earning, deduction, reimbursement, employer contribution) and each rule (fixed, % of
-#      Basic, % of CTC, % of Gross), create a QA component with a value of 5.
-#   3. Confirm it saved with that classification and that the list shows the right rule label, then delete it. All
-#      failures are collected and reported together.
-#   4. For the earning as a % of Gross combination, confirm instead that the request returns 422 with a
-#      calculation_type error.
-#   5. Confirm no other combination was refused or mislabelled.
+#   2. Save the settings with PT enabled, the state Kerala and PT slabs in use.
+#   3. Read the current PT slabs.
+#   4. Send a save-slabs request with overlapping slabs (up to 20,000, then up to 15,000).
+#   5. Send another with a negative tax amount.
+#   6. Send another whose last slab isn't open-ended.
+#   7. Confirm all three return 422; the failure message names any accepted.
+#   8. Clean up (runs even if the test fails): put the original slabs back if they changed, save the original Payroll
+#      settings back.

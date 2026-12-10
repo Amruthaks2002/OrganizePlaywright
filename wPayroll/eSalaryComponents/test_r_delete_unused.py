@@ -8,7 +8,7 @@ import time
 from urllib.parse import unquote
 
 import pytest
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 from utils.learning_helper import BASE_URL, goto, settle
 
 
@@ -88,7 +88,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -100,10 +104,6 @@ def api(page: Page, method, path, data=None):
         return response.status, response.json()
     except Exception:
         return response.status, response.text()
-
-
-def errors_of(body):
-    return body.get("errors", {}) if isinstance(body, dict) else {}
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
@@ -130,28 +130,30 @@ def create_component(hr: Page, **fields):
     return api(hr, "POST", "/payroll/components", component_data(**fields))
 
 
-def delete_component_by_code(hr: Page, code):
-    found = component_by_code(hr, code)
-    if found:
-        api(hr, "DELETE", f"/payroll/components/{found['id']}")
+def modal_button(page: Page, name):
+    """Clicks a button in the topmost dialog."""
+    page.locator("div.fixed:visible").get_by_role("button", name=name, exact=False).last.click()
+    page.wait_for_timeout(1000)
 
 
-def test_value_limits():
-    """PR-049: a negative value, or more than 100 for a percentage rule, is refused.
-    Likely to fail: 150 % of Basic was accepted during exploration. Anything created is deleted."""
+def test_delete_unused():
+    """PR-057: an unused custom component can be deleted from its row."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
+        hr.on("dialog", lambda d: d.accept())
 
+        create_component(hr, name="QA delete me", code="QADELME")
         try:
-            status, body = create_component(hr, name="QA negative", code="QANEG", value=-5)
-            assert status == 422 and "value" in errors_of(body), f"negative value: {status}"
-            status, body = create_component(hr, name="QA over 100", code="QAOVER", calculation_type="percent_of_basic",
-                                            value=150)
-            assert status == 422 and "value" in errors_of(body), f"150 % accepted: {status}"
+            goto(hr, COMPONENTS_URL)
+            hr.locator("main tbody tr").filter(has_text="QADELME").first.get_by_role("button", name="Delete").click()
+            modal_button(hr, "Delete")
+            expect(hr.locator("main tbody tr").filter(has_text="QADELME")).to_have_count(0, timeout=10000)
+            assert component_by_code(hr, "QADELME") is None
         finally:
-            delete_component_by_code(hr, "QANEG")
-            delete_component_by_code(hr, "QAOVER")
+            found = component_by_code(hr, "QADELME")
+            if found:
+                api(hr, "DELETE", f"/payroll/components/{found['id']}")
 
         browser.close()
 
@@ -159,14 +161,13 @@ def test_value_limits():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_value_limits
+# Test Case: test_delete_unused
 # Test Description:
-#   PR-049: a negative value, or more than 100 for a percentage rule, is refused. Likely to fail: 150 % of Basic was
-#   accepted during exploration. Anything created is deleted.
+#   PR-057: an unused custom component can be deleted from its row.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Send a create-component request with a value of -5.
-#   3. Confirm it returns 422 with a value error.
-#   4. Send another as a % of Basic rule with a value of 150.
-#   5. Confirm it returns 422 with a value error.
-#   6. Clean up (runs even if the test fails): delete any QANEG or QAOVER component.
+#   2. Create a component with the code QADELME.
+#   3. Open Salary Components, click Delete on its row and confirm in the dialog.
+#   4. Confirm the row disappears.
+#   5. Confirm the component no longer exists in the page data.
+#   6. Clean up (runs even if the test fails): delete the component if it is still there.

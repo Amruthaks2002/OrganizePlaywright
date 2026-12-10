@@ -5,6 +5,7 @@ import json
 import os
 import struct
 import time
+from contextlib import contextmanager
 from urllib.parse import unquote
 
 import pytest
@@ -88,7 +89,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -107,6 +112,7 @@ def errors_of(body):
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
+QA_PREFIX = "QA Payroll"
 
 
 def components(hr: Page):
@@ -136,20 +142,50 @@ def delete_component_by_code(hr: Page, code):
         api(hr, "DELETE", f"/payroll/components/{found['id']}")
 
 
-def test_duplicates_refused():
-    """PR-047: a component reusing an existing code (HRA) or an existing name (HRA) is refused.
-    Anything that does get created is deleted."""
+@contextmanager
+def qa_component(hr: Page, **fields):
+    """A QA component for the test (unique name / code), deleted afterwards. Yields the component."""
+    from utils.onboarding_helper import unique_tag
+    tag = unique_tag().upper()
+    fields = {"name": f"{QA_PREFIX} {tag}", "code": f"QA{tag}"[:10], **fields}
+    status, body = create_component(hr, **fields)
+    assert status in (200, 302, 303), f"creating component failed: {status} {errors_of(body)}"
+    try:
+        yield component_by_code(hr, fields["code"])
+    finally:
+        delete_component_by_code(hr, fields["code"])
+        # a component that was ever on a salary (even a cancelled one) can't be deleted, so switch it off instead
+        left = component_by_code(hr, fields["code"])
+        if left and left["is_active"]:
+            api(hr, "PATCH", f"/payroll/components/{left['id']}/toggle")
+
+
+LABELS = {"fixed": "Fixed amount (monthly)", "percent_of_basic": "% of Basic", "percent_of_ctc": "% of CTC",
+          "percent_of_gross": "% of Gross"}
+
+
+def test_types_and_rules():
+    """PR-051: every classification (earning, deduction, reimbursement, employer contribution) saves with every rule
+    (fixed, % of Basic, % of CTC, % of Gross), and the list shows the right rule label - except an earning as a % of
+    Gross, which the app refuses by design (gross is made of the earnings). Each is deleted afterwards."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
 
-        status, body = create_component(hr, name="QA duplicate code", code="HRA")
-        assert status == 422 and "code" in errors_of(body), f"duplicate code: {status} {body}"
-        try:
-            status, body = create_component(hr, name=component_by_code(hr, "HRA")["name"], code="QADUPNAME")
-            assert status == 422 and "name" in errors_of(body), f"duplicate name accepted: {status}"
-        finally:
-            delete_component_by_code(hr, "QADUPNAME")
+        refused = []
+        for kind in ("earning", "deduction", "reimbursement", "employer_contribution"):
+            for rule, label in LABELS.items():
+                if (kind, rule) == ("earning", "percent_of_gross"):
+                    status, body = create_component(hr, name="QA earning of gross", code="QAEOG", calculation_type=rule, value=5)
+                    delete_component_by_code(hr, "QAEOG")
+                    assert status == 422 and "calculation_type" in errors_of(body), status
+                    continue
+                try:
+                    with qa_component(hr, type=kind, calculation_type=rule, value=5) as component:
+                        assert (component["type"], component["calculation_type_label"]) == (kind, label)
+                except AssertionError as error:
+                    refused.append((kind, rule, str(error)[:120]))
+        assert not refused, refused
 
         browser.close()
 
@@ -157,15 +193,17 @@ def test_duplicates_refused():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_duplicates_refused
+# Test Case: test_types_and_rules
 # Test Description:
-#   PR-047: a component reusing an existing code (HRA) or an existing name (HRA) 
-# is refused. Anything that does get
-#   created is deleted.
+#   PR-051: every classification (earning, deduction, reimbursement, employer contribution) saves with every rule
+#   (fixed, % of Basic, % of CTC, % of Gross), and the list shows the right rule label - except an earning as a % of
+#   Gross, which the app refuses by design (gross is made of the earnings). Each is deleted afterwards.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Send a create-component request with a new name and the existing code "HRA".
-#   3. Confirm it returns 422 with a code error.
-#   4. Send another with the existing HRA name and the new code QADUPNAME.
-#   5. Confirm it returns 422 with a name error.
-#   6. Clean up (runs even if the test fails): delete any QADUPNAME component.
+#   2. For each classification (earning, deduction, reimbursement, employer contribution) and each rule (fixed, % of
+#      Basic, % of CTC, % of Gross), create a QA component with a value of 5.
+#   3. Confirm it saved with that classification and that the list shows the right rule label, then delete it. All
+#      failures are collected and reported together.
+#   4. For the earning as a % of Gross combination, confirm instead that the request returns 422 with a
+#      calculation_type error.
+#   5. Confirm no other combination was refused or mislabelled.

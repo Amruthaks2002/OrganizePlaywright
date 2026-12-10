@@ -81,7 +81,11 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
@@ -92,18 +96,24 @@ def components(hr: Page):
     return props_at(hr, COMPONENTS_URL)["components"]
 
 
-def test_system_not_deletable():
-    """PR-043: system components carry the "system" badge and have no Delete action."""
+def test_display_order():
+    """PR-062: within each classification the components list follows display order."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        system = [c["code"] for c in components(hr) if c["is_system"]]
-
+        # the rows and the page come from the same page load, so components created or deleted by tests running in
+        # parallel can't make them disagree
         goto(hr, COMPONENTS_URL)
-        for code in system:
-            row = hr.locator("main tbody tr").filter(has_text=code).first
-            assert "system" in row.inner_text(), f"{code} has no system badge"
-            assert row.get_by_role("button", name="Delete").count() == 0, f"{code} can be deleted"
+        rows = page_props(hr)["components"]
+
+        codes = {c["code"] for c in rows}
+        # grouped by classification (earnings, deductions, reimbursements, employer contributions), then display order
+        groups = ["earning", "deduction", "reimbursement", "employer_contribution"]
+        expected = [c["code"] for c in sorted(rows, key=lambda c: (groups.index(c["type"]), c["display_order"]))]
+        # each row shows its code on a line of its own
+        shown = [code for text in hr.locator("main tbody tr").all_inner_texts()
+                 for code in [next((line.strip() for line in text.splitlines() if line.strip() in codes), None)] if code]
+        assert shown == expected
 
         browser.close()
 
@@ -111,11 +121,12 @@ def test_system_not_deletable():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_system_not_deletable
+# Test Case: test_display_order
 # Test Description:
-#   PR-043: system components carry the "system" badge and have no Delete action.
+#   PR-062: within each classification the components list follows display order.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read the codes of all the system components from the page data.
-#   3. Open Salary Components.
-#   4. For each system component's row, confirm it shows the "system" badge and has no Delete button.
+#   2. Read all the components from the page data and sort them by classification (earnings, deductions,
+#      reimbursements, employer contributions), then display order.
+#   3. Open Salary Components and read the codes from the table, top to bottom.
+#   4. Confirm they are in the same order.

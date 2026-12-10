@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import hmac
-import json
 import os
 import struct
 import time
@@ -16,15 +15,6 @@ from utils.learning_helper import BASE_URL, goto, settle
 # PAYROLL_HR_RECOVERY_CODES (comma separated, each works once).
 HR_STATE = os.path.expanduser(os.environ.get("PAYROLL_HR_STATE", "~/.organice/payroll_hr_state.json"))
 USED_CODES = HR_STATE + ".used-codes"
-
-
-def page_props(page: Page):
-    return json.loads(page.locator("[data-page]").first.get_attribute("data-page"))["props"]
-
-
-def props_at(page: Page, url):
-    goto(page, url)
-    return page_props(page)
 
 
 def dev_login(page: Page, role):
@@ -81,33 +71,32 @@ def open_hr(browser):
         dev_login(page, "hr")
     verify_payroll(page)
     os.makedirs(os.path.dirname(HR_STATE), exist_ok=True)
-    context.storage_state(path=HR_STATE)
+    # written to a temporary file and then moved into place, so parallel (xdist) workers never read a half-written
+    # session file
+    tmp = f"{HR_STATE}.{os.getpid()}.tmp"
+    context.storage_state(path=tmp)
+    os.replace(tmp, HR_STATE)
     return page
 
 
 COMPONENTS_URL = f"{BASE_URL}/payroll/components"
 
 
-def components(hr: Page):
-    return props_at(hr, COMPONENTS_URL)["components"]
-
-
-def test_display_order():
-    """PR-062: within each classification the components list follows display order."""
+def test_search():
+    """PR-042: searching by code (PF_EMP), name (HRA) or formula (% of Gross) shows only the matching components."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=os.environ.get("HEADLESS") == "1")
         hr = open_hr(browser)
-        rows = components(hr)
 
         goto(hr, COMPONENTS_URL)
-        codes = {c["code"] for c in rows}
-        # grouped by classification (earnings, deductions, reimbursements, employer contributions), then display order
-        groups = ["earning", "deduction", "reimbursement", "employer_contribution"]
-        expected = [c["code"] for c in sorted(rows, key=lambda c: (groups.index(c["type"]), c["display_order"]))]
-        # each row shows its code on a line of its own
-        shown = [code for text in hr.locator("main tbody tr").all_inner_texts()
-                 for code in [next((line.strip() for line in text.splitlines() if line.strip() in codes), None)] if code]
-        assert shown == expected
+        search = hr.get_by_placeholder("Filter by name, code or formula…")
+        for term, must_include, must_exclude in (("PF_EMP", "PF_EMP", "HRA"), ("HRA", "HRA", "PF_EMP"),
+                                                 ("% of Gross", "ESI_EMP", "BASIC")):
+            search.fill(term)
+            hr.wait_for_timeout(500)
+            rows = hr.locator("main tbody tr")
+            assert rows.filter(has_text=must_include).count() >= 1, f"{term}: {must_include} missing"
+            assert rows.filter(has_text=must_exclude).count() == 0, f"{term}: {must_exclude} still listed"
 
         browser.close()
 
@@ -115,12 +104,12 @@ def test_display_order():
 # ====================================================================================================
 # TEST CASES
 #
-# Test Case: test_display_order
+# Test Case: test_search
 # Test Description:
-#   PR-062: within each classification the components list follows display order.
+#   PR-042: searching by code (PF_EMP), name (HRA) or formula (% of Gross) shows only the matching components.
 # Test Steps:
 #   1. Open a browser and sign in as HR (Payroll unlocked).
-#   2. Read all the components from the page data and sort them by classification (earnings, deductions,
-#      reimbursements, employer contributions), then display order.
-#   3. Open Salary Components and read the codes from the table, top to bottom.
-#   4. Confirm they are in the same order.
+#   2. Open Salary Components and type "PF_EMP" in the filter box.
+#   3. Confirm PF_EMP is listed and HRA is not.
+#   4. Type "HRA" and confirm HRA is listed and PF_EMP is not.
+#   5. Type "% of Gross" and confirm ESI_EMP is listed and BASIC is not.
